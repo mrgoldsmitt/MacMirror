@@ -1,0 +1,11 @@
+# Build artifacts
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+.DS_Store
+
+# Staging & Local App Bundle (DMG is published via GitHub Releases / tracked if needed)
+.dmg_staging/
+SMART Mirror Native.app/

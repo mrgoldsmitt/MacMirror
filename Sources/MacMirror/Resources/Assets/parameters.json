@@ -1,0 +1,16 @@
+{
+    "buttonRadiusDefault": 8,
+    "textFieldRadiusDefault": 8,
+    "toastRadiusDefault": 8,
+    "dropdownRadiusDefault": 0,
+    "switchRadiusDefault": 999,
+    "alertRadiusDefault": 8,
+    "dialogRadiusDefault": 12,
+    "checkboxRadiusDefault": 8,
+    "buttonRadiusNone": 0,
+    "switchRadiusFocus": 999,
+    "checkboxRadiusFocus": 12,
+    "badgeRadiusDefault": 8,
+    "radiobuttonRadiusDefault": 999,
+    "radiobuttonRadiusFocus": 999
+}

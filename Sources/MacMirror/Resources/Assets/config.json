@@ -1,0 +1,21 @@
+{
+    "app": {
+        "appName": "SMART Mirror App",
+        "appId": "f10632d2-9fbf-11e8-8999-ff918fb3468a",
+        "joinPage": "smartmirrorlink",
+        "support": "https://www.smarttech.com/smartmirrorhelp",
+        "privacy": "https://www.smarttech.com/Legal/Privacy%20Policies/Privacy-Policy",
+        "organization": "SMART Technologies ULC",
+        "domain": "smartmirror.link",
+        "versionName": "2.49.1",
+        "buildNumber": "50573",
+        "versionCode": 0,
+        "channel": "released",
+        "flavour": "Smart",
+        "release": "smart",
+        "extraLanguages": {
+            "ar": "عربي",
+            "hi": "हिन्दी"
+        }
+    }
+}
