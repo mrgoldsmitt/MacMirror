@@ -7,6 +7,7 @@ public final class SMARTMirrorAppDelegate: NSObject, NSApplicationDelegate {
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        FileLogger.shared.log(.info, category: "App", "SMART Mirror Native gestartet (macOS \(ProcessInfo.processInfo.operatingSystemVersionString))")
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -42,22 +43,28 @@ public struct SMARTMirrorNativeApp: App {
         .commands {
             CommandMenu("SMART Mirror") {
                 Button("Bildschirmfreigabe starten/stoppen") {
-                    Task {
+                    let client = signalingClient
+                    Task { [client] in
                         if captureService.isCapturing {
                             whiteboardController.hideOverlayAndToolbar()
+                            captureService.onRawVideoBuffer = nil
                             await captureService.stopCapture()
-                            signalingClient.setLocalPresenting(false)
+                            await client.stopScreenSharingStream()
                         } else {
+                            captureService.onRawVideoBuffer = { [weak weakClient = client] pixelBuffer, timestampNs in
+                                weakClient?.pushCapturedVideoFrame(pixelBuffer: pixelBuffer, timestampNs: timestampNs)
+                            }
                             await captureService.startCapture(settings: configManager.userSettings)
-                            signalingClient.setLocalPresenting(true)
+                            await client.startScreenSharingStream(settings: configManager.userSettings)
                             whiteboardController.showOverlayAndToolbar(
                                 captureService: captureService,
-                                signalingClient: signalingClient,
+                                signalingClient: client,
                                 onStopShare: {
                                     Task {
                                         whiteboardController.hideOverlayAndToolbar()
+                                        captureService.onRawVideoBuffer = nil
                                         await captureService.stopCapture()
-                                        signalingClient.setLocalPresenting(false)
+                                        await client.stopScreenSharingStream()
                                     }
                                 }
                             )

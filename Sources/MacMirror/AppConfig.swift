@@ -4,7 +4,7 @@ import SystemConfiguration
 /// Represents the decrypted configuration from `ClientSettings.dn` and `config.json` / `featureFlags.json`,
 /// plus user settings persisted safely in `~/Library/Application Support/SMARTMirrorNative/`
 /// (fixing the original app's bug of writing to `Contents/MacOS/ClientSettings.dn` with mode `0777`).
-public struct SMARTBackendConfig: Codable, Equatable {
+public struct SMARTBackendConfig: Codable, Equatable, Sendable {
     public var xmppResource: String = "X/{C541F086-0D17-48B3-801B-70FC260D9F5A}"
     public var xmppPort: Int = 443
     public var xmppPassword: String = "LL1npSzYin7scJ8R"

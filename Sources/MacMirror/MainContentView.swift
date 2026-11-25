@@ -58,6 +58,8 @@ public struct MainContentView: View {
     @State private var showShareLinkSheet: Bool = false
     @State private var newWebLinkInput: String = ""
     @State private var showStatsOverlay: Bool = false
+    @State private var liveTestOutput: String = ""
+    @State private var isRunningLiveTest: Bool = false
 
     public init(
         configManager: AppConfigManager,
@@ -359,13 +361,24 @@ public struct MainContentView: View {
                 .cornerRadius(8)
 
                 if case .error(let errMsg) = signalingClient.phase {
-                    HStack(spacing: 8) {
-                        Image(systemName: "xmark.octagon.fill")
-                            .foregroundColor(SMARTTheme.destructiveRed)
-                        Text(errMsg)
-                            .font(.system(size: 12))
-                            .foregroundColor(SMARTTheme.destructiveRed)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "xmark.octagon.fill")
+                                .foregroundColor(SMARTTheme.destructiveRed)
+                            Text(errMsg)
+                                .font(.system(size: 12))
+                                .foregroundColor(SMARTTheme.destructiveRed)
+                            Spacer()
+                            Button(isDE ? "Log-Ordner öffnen" : "Open Logs") {
+                                FileLogger.shared.openLogFolderInFinder()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
                     }
+                    .padding(8)
+                    .background(SMARTTheme.destructiveRed.opacity(0.08))
+                    .cornerRadius(8)
                 }
 
                 // Connect Button
@@ -380,7 +393,8 @@ public struct MainContentView: View {
                             config: configManager.backendConfig,
                             settings: configManager.userSettings
                         )
-                        if cleanID.uppercased() == "DEMO" || cleanID == "000000" {
+                        if case .connected(_, true) = signalingClient.phase,
+                           cleanID.uppercased() == "DEMO" || cleanID == "000000" {
                             await startScreenSharing()
                         }
                     }
@@ -494,7 +508,8 @@ public struct MainContentView: View {
                                             config: configManager.backendConfig,
                                             settings: configManager.userSettings
                                         )
-                                        if receiver.isSimulated {
+                                        if case .connected(_, true) = signalingClient.phase,
+                                           receiver.sessionID.uppercased() == "DEMO" || receiver.sessionID == "000000" {
                                             await startScreenSharing()
                                         }
                                     }
@@ -938,8 +953,19 @@ public struct MainContentView: View {
 
                     // Live Protocol Log Card
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(isDE ? "Live-Signaling-Protokoll" : "Signaling Log")
-                            .font(.system(size: 13, weight: .bold))
+                        HStack {
+                            Text(isDE ? "Live-Signaling & WebRTC" : "Signaling & WebRTC")
+                                .font(.system(size: 13, weight: .bold))
+                            Spacer()
+                            Button(isDE ? "Log-Ordner" : "Logs") {
+                                FileLogger.shared.openLogFolderInFinder()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        Text("WebRTC: \(signalingClient.webRTCConnectionState)")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(SMARTTheme.brandPurple)
                         ScrollView {
                             VStack(alignment: .leading, spacing: 4) {
                                 ForEach(signalingClient.protocolLog.suffix(12), id: \.self) { line in
@@ -1026,8 +1052,11 @@ public struct MainContentView: View {
     }
 
     private func startScreenSharing() async {
+        captureService.onRawVideoBuffer = { [weak signalingClient] pixelBuffer, timestampNs in
+            signalingClient?.pushCapturedVideoFrame(pixelBuffer: pixelBuffer, timestampNs: timestampNs)
+        }
         await captureService.startCapture(settings: configManager.userSettings)
-        signalingClient.setLocalPresenting(true)
+        await signalingClient.startScreenSharingStream(settings: configManager.userSettings)
         whiteboardController.showOverlayAndToolbar(
             captureService: captureService,
             signalingClient: signalingClient,
@@ -1039,8 +1068,9 @@ public struct MainContentView: View {
 
     private func stopScreenSharingIfNeeded() async {
         whiteboardController.hideOverlayAndToolbar()
+        captureService.onRawVideoBuffer = nil
         await captureService.stopCapture()
-        signalingClient.setLocalPresenting(false)
+        await signalingClient.stopScreenSharingStream()
     }
 
     // MARK: - Participants Management View (`AttendeesPanel.qml`)
@@ -1389,6 +1419,58 @@ public struct MainContentView: View {
                         nativeFix: "Typsichere Swift-Enum `SharedMediaItem.MediaType.zip` behandelt ZIP-Archive fehlerfrei."
                     )
                 }
+
+                // Live Cloud Connectivity & File Log Diagnostic Panel
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Image(systemName: "network.badge.shield.half.filled")
+                            .foregroundColor(SMARTTheme.brandPurple)
+                        Text("Live-Verbindungsdiagnose (XMPP STARTTLS + STUN/TURN REST + Datei-Log)")
+                            .font(.system(size: 15, weight: .bold))
+                        Spacer()
+                        Button {
+                            FileLogger.shared.openLogFolderInFinder()
+                        } label: {
+                            Label("Log-Ordner öffnen", systemImage: "folder")
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            isRunningLiveTest = true
+                            Task {
+                                liveTestOutput = await signalingClient.runLiveConnectivitySelfTest(config: configManager.backendConfig)
+                                isRunningLiveTest = false
+                            }
+                        } label: {
+                            if isRunningLiveTest {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label("Live-Verbindungstest (XMPP + STUN/TURN)", systemImage: "antenna.radiowaves.left.and.right")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(SMARTTheme.brandPurple)
+                        .disabled(isRunningLiveTest)
+                    }
+
+                    Text("Log-Datei: \(FileLogger.shared.logFileURL.path)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.secondary)
+
+                    if !liveTestOutput.isEmpty {
+                        Text(liveTestOutput)
+                            .font(.system(size: 11, design: .monospaced))
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(NSColor.textBackgroundColor))
+                            .cornerRadius(8)
+                    }
+                }
+                .padding(16)
+                .background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(Color(NSColor.controlBackgroundColor))
+                )
 
                 // Decrypted XML & Crypto Self-Test Panel
                 VStack(alignment: .leading, spacing: 8) {

@@ -10,14 +10,31 @@ swift build -c release
 APP_BUNDLE="$PROJECT_DIR/SMART Mirror Native.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
+FRAMEWORKS_DIR="$CONTENTS_DIR/Frameworks"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 rm -rf "$APP_BUNDLE"
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$RESOURCES_DIR"
 
 BIN_PATH="$(swift build -c release --show-bin-path)"
 cp "$BIN_PATH/SMARTMirrorNative" "$MACOS_DIR/SMARTMirrorNative"
 chmod +x "$MACOS_DIR/SMARTMirrorNative"
+
+WEBRTC_SRC=""
+if [ -d "$BIN_PATH/WebRTC.framework" ]; then
+    WEBRTC_SRC="$BIN_PATH/WebRTC.framework"
+elif [ -d "$PROJECT_DIR/.build/artifacts/webrtc/WebRTC/WebRTC.xcframework/macos-x86_64_arm64/WebRTC.framework" ]; then
+    WEBRTC_SRC="$PROJECT_DIR/.build/artifacts/webrtc/WebRTC/WebRTC.xcframework/macos-x86_64_arm64/WebRTC.framework"
+fi
+
+if [ -n "$WEBRTC_SRC" ]; then
+    echo "Embedding WebRTC.framework from $WEBRTC_SRC..."
+    cp -R "$WEBRTC_SRC" "$FRAMEWORKS_DIR/"
+    install_name_tool -add_rpath @executable_path/../Frameworks "$MACOS_DIR/SMARTMirrorNative" 2>/dev/null || true
+else
+    echo "ERROR: WebRTC.framework not found!" >&2
+    exit 1
+fi
 
 if [ -d "$BIN_PATH/MacMirror_MacMirror.bundle" ]; then
     cp -R "$BIN_PATH/MacMirror_MacMirror.bundle" "$RESOURCES_DIR/"
@@ -70,9 +87,11 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 </plist>
 EOF
 
+codesign --force --deep --sign - "$FRAMEWORKS_DIR/WebRTC.framework"
 codesign --force --deep --sign - "$APP_BUNDLE"
 echo "Successfully built and signed: $APP_BUNDLE"
 file "$MACOS_DIR/SMARTMirrorNative"
+otool -L "$MACOS_DIR/SMARTMirrorNative"
 
 # Build installable DMG with /Applications drag-and-drop symlink
 DMG_STAGING="$PROJECT_DIR/.dmg_staging"

@@ -1,4 +1,6 @@
 import Foundation
+import CoreVideo
+import WebRTC
 
 /// Models an attendee / participant in a SMART Mirror session (`AttendeeItem` in `SMARTMirrorApp`).
 public struct SessionParticipant: Identifiable, Equatable, Codable {
@@ -133,26 +135,26 @@ public struct SharedMediaItem: Identifiable, Equatable, Codable {
     }
 }
 
-/// Real-time WebRTC & stream telemetry (`SessionStatsPanel.qml`, toggled via `Cmd+Shift+S` or toolbar button).
+/// Real-time WebRTC & stream telemetry (`SessionStatsPanel.qml`).
 public struct StreamTelemetryStats: Equatable {
     public var resolution: String = "1920×1080"
     public var fps: Int = 60
-    public var bitrateKbps: Int = 6850
-    public var codec: String = "H.264 (VideoToolbox Hardware)"
+    public var bitrateKbps: Int = 4044
+    public var codec: String = "H.264 (VideoToolbox Hardware via WebRTC M158)"
     public var rttMs: Int = 4
     public var packetLossPercent: Double = 0.0
-    public var transportProtocol: String = "WSS TLS 1.3 + WebRTC DTLS-SRTP"
+    public var transportProtocol: String = "WSS TLS (Binary JSON) + WebRTC DTLS-SRTP"
     public var audioState: String = "ScreenCaptureKit 48 kHz Stereo"
 
     public init() {}
 }
 
-/// Reconstructed multi-step connection state machine from `LocalClientMessenger::nextConnectionStep` (`0x100232f50`):
-/// 1. Resolves Session ID via `MeetingIDFactory::resolve`.
-/// 2. For 10-digit IDs -> connects directly via `wss://<ip>:8443` with mutual TLS / certificate pinning override (`ignoreSslErrors()`).
-/// 3. For 6-8 digit IDs -> queries `BroadcastManager::checkBroadcastAvailable` (`https://montage.displaynote.com`)
-///    and `StunTurnManager` (`https://stun-turn-rest-api.displaynote.com`), resolves `_montage._tcp.local.` or XMPP (`xmpp.displaynote.com:443`),
-///    and falls back cleanly to the built-in Local Receiver Simulator when testing offline or without a physical SMART Board.
+/// Complete DisplayNote Montage / SMART Mirror Signaling + WebRTC Coordinator:
+/// 1. 10-digit Meeting IDs -> direct `wss://<ip>:8443` via `LocalWebSocketClient` (Binary JSON frames).
+/// 2. 6–8 digit Meeting IDs / Room Names -> real RFC 6120 XMPP STARTTLS + SASL PLAIN on `xmpp.displaynote.com:443`,
+///    `RequestReceiverJidIq`, local `wss://<service_host>:<service_port>` connection attempts, or XMPP `<montage-signaling>` fallback.
+/// 3. `DEMO` / `000000` -> explicit local Mac loopback simulator for offline testing.
+/// 4. Real WebRTC (`WebRTCManager`) call setup (`active-display-change`, `call-up`, `accept-call`, `negotiating` SDP/ICE, `track-uuid`, `hang-up`).
 @MainActor
 public final class SignalingClient: NSObject, ObservableObject {
 
@@ -166,6 +168,22 @@ public final class SignalingClient: NSObject, ObservableObject {
         case error(String)
     }
 
+    private enum ActiveTransport {
+        case none
+        case simulated
+        case websocket
+        case xmpp(receiverJID: String)
+
+        var descriptionText: String {
+            switch self {
+            case .none: return "Nicht verbunden"
+            case .simulated: return "Lokaler Loopback-Simulator"
+            case .websocket: return "WSS TLS (Binary JSON) + WebRTC DTLS-SRTP"
+            case .xmpp(let jid): return "XMPP STARTTLS Tunnel (\(jid)) + WebRTC"
+            }
+        }
+    }
+
     @Published public private(set) var phase: ConnectionPhase = .disconnected
     @Published public private(set) var activeSessionID: String = ""
     @Published public private(set) var connectedReceiverName: String = ""
@@ -177,29 +195,156 @@ public final class SignalingClient: NSObject, ObservableObject {
     @Published public var isRemoteControlActive: Bool = false
     @Published public var telemetry = StreamTelemetryStats()
     @Published public private(set) var protocolLog: [String] = []
+    @Published public private(set) var webRTCConnectionState: String = "Bereit"
 
-    private var webSocketTask: URLSessionWebSocketTask?
-    private var urlSession: URLSession?
+    private let logger = FileLogger.shared
+    private let webRTCManager = WebRTCManager()
+    private var xmppClient: XMPPClient?
+    private var localWSClient: LocalWebSocketClient?
+    private var activeTransport: ActiveTransport = .none
+
+    private var clientUID: String = "{\(UUID().uuidString.lowercased())}"
+    private var activeConfig: SMARTBackendConfig = SMARTBackendConfig()
+    private var activeSettings: UserSettings = UserSettings()
+    private var currentAttendeeName: String = "Mac"
+    private var currentConnectAsTeacher: Bool = false
+
+    // Handshake awaiters
+    private var localSubscriptionContinuation: CheckedContinuation<[String: Any], Error>?
+    private var montageConnectedContinuation: CheckedContinuation<[String: Any], Error>?
 
     public override init() {
         super.init()
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 4.0
-        config.timeoutIntervalForResource = 6.0
-        self.urlSession = URLSession(configuration: config, delegate: SelfSignedTLSDelegate(), delegateQueue: .main)
+        setupWebRTCCallbacks()
     }
 
-    public func log(_ entry: String) {
+    public func log(_ entry: String, level: FileLogger.Level = .info, category: String = "Signaling") {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
         let line = "[\(formatter.string(from: Date()))] \(entry)"
         protocolLog.append(line)
-        if protocolLog.count > 200 {
-            protocolLog.removeFirst(protocolLog.count - 200)
+        if protocolLog.count > 250 {
+            protocolLog.removeFirst(protocolLog.count - 250)
+        }
+        logger.log(level, category: category, entry)
+    }
+
+    /// Directly feeds captured `CVPixelBuffer` frames from `ScreenCaptureService` to `WebRTCManager` on the video queue.
+    nonisolated public func pushCapturedVideoFrame(pixelBuffer: CVPixelBuffer, timestampNs: Int64) {
+        webRTCManager.pushVideoFrame(pixelBuffer: pixelBuffer, timestampNs: timestampNs)
+    }
+
+    private func setupWebRTCCallbacks() {
+        webRTCManager.onSendCallUp = { [weak self] callId in
+            Task { @MainActor in
+                guard let self else { return }
+                let msg: [String: Any] = [
+                    "subject": "call-up",
+                    "callId": callId,
+                    "source": self.clientUID,
+                    "dest": "admin-receiver",
+                    "from": self.clientUID,
+                    "to": "admin-receiver"
+                ]
+                await self.sendProtocolJSON(msg)
+            }
+        }
+
+        webRTCManager.onSendAcceptCall = { [weak self] callId in
+            Task { @MainActor in
+                guard let self else { return }
+                let msg: [String: Any] = [
+                    "subject": "accept-call",
+                    "callId": callId,
+                    "source": self.clientUID,
+                    "dest": "admin-receiver",
+                    "from": self.clientUID,
+                    "to": "admin-receiver"
+                ]
+                await self.sendProtocolJSON(msg)
+            }
+        }
+
+        webRTCManager.onSendHangUp = { [weak self] callId in
+            Task { @MainActor in
+                guard let self else { return }
+                let msg: [String: Any] = [
+                    "subject": "hang-up",
+                    "callId": callId,
+                    "source": self.clientUID,
+                    "dest": "admin-receiver",
+                    "from": self.clientUID,
+                    "to": "admin-receiver"
+                ]
+                await self.sendProtocolJSON(msg)
+            }
+        }
+
+        webRTCManager.onSendSDP = { [weak self] callId, type, sdp in
+            Task { @MainActor in
+                guard let self else { return }
+                let msg: [String: Any] = [
+                    "subject": "negotiating",
+                    "type": type,
+                    "callId": callId,
+                    "sdp": sdp,
+                    "source": self.clientUID,
+                    "dest": "admin-receiver",
+                    "from": self.clientUID,
+                    "to": "admin-receiver"
+                ]
+                await self.sendProtocolJSON(msg)
+            }
+        }
+
+        webRTCManager.onSendIceCandidate = { [weak self] callId, sdpMid, sdpMLineIndex, candidate in
+            Task { @MainActor in
+                guard let self else { return }
+                let msg: [String: Any] = [
+                    "subject": "negotiating",
+                    "type": "candidate",
+                    "callId": callId,
+                    "id": sdpMid,
+                    "label": Int(sdpMLineIndex),
+                    "candidate": candidate,
+                    "source": self.clientUID,
+                    "dest": "admin-receiver",
+                    "from": self.clientUID,
+                    "to": "admin-receiver"
+                ]
+                await self.sendProtocolJSON(msg)
+            }
+        }
+
+        webRTCManager.onSendTrackUuid = { [weak self] callId, trackId, uuid, mediaStreamId in
+            Task { @MainActor in
+                guard let self else { return }
+                let msg: [String: Any] = [
+                    "subject": "track-uuid",
+                    "callId": callId,
+                    "trackId": trackId,
+                    "uuid": uuid,
+                    "mediaStreamId": mediaStreamId,
+                    "source": self.clientUID,
+                    "dest": "admin-receiver",
+                    "from": self.clientUID,
+                    "to": "admin-receiver"
+                ]
+                await self.sendProtocolJSON(msg)
+            }
+        }
+
+        webRTCManager.onConnectionStateChanged = { [weak self] stateText in
+            Task { @MainActor in
+                guard let self else { return }
+                self.webRTCConnectionState = stateText
+                self.log("WebRTC Status: \(stateText)", category: "WebRTC")
+            }
         }
     }
 
-    /// Executes the reconstructed `LocalClientMessenger::nextConnectionStep` workflow.
+    // MARK: - Main Connection Flow (`LocalClientMessenger::nextConnectionStep`)
+
     public func connect(
         rawMeetingID: String,
         attendeeName: String,
@@ -207,40 +352,55 @@ public final class SignalingClient: NSObject, ObservableObject {
         config: SMARTBackendConfig,
         settings: UserSettings
     ) async {
+        disconnect()
+
         let normalizedID = MeetingIDFactory.normalize(rawMeetingID)
         guard let route = MeetingIDFactory.resolve(normalizedID) else {
-            phase = .error("Ungültige Sitzungs-ID. Bitte gib eine 6- oder 10-stellige Nummer, einen Raumnamen oder DEMO ein.")
+            let err = "Ungültige Sitzungs-ID. Bitte gib eine 6–8-stellige Nummer, eine 10-stellige Direkt-IP-ID oder DEMO ein."
+            log(err, level: .error)
+            phase = .error(err)
             return
         }
 
         let cleanName = attendeeName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else {
-            phase = .error("Bitte gib deinen Namen ein.")
+            let err = "Bitte gib deinen Namen ein."
+            log(err, level: .error)
+            phase = .error(err)
             return
         }
 
+        self.activeConfig = config
+        self.activeSettings = settings
+        self.currentAttendeeName = cleanName
+        self.currentConnectAsTeacher = connectAsTeacher
+        self.clientUID = "{\(UUID().uuidString.lowercased())}"
+
         protocolLog.removeAll()
         phase = .resolvingMeetingID(normalizedID)
-        log("MeetingIDFactory::resolve(\"\(normalizedID)\") -> \(route)")
+        log("Starte Verbindungsaufbau für Sitzungs-ID '\(normalizedID)' als '\(cleanName)' (UID: \(clientUID))")
 
-        // Generate TEA token & HMAC-SHA1 STUN/TURN signature as original binary does
-        let teaToken = CryptoService.teaEncrypt("\(normalizedID):\(cleanName)")
-        log("TEA::encrypt Handshake-Token (32 Runden, delta=0x9e3779b9): \(teaToken.prefix(32))…")
-
-        let timestamp = Int(Date().timeIntervalSince1970)
-        let stunSignature = CryptoService.hmacSHA1Base64(
-            message: "\(timestamp):\(config.appId)",
-            key: config.stunTurnSharedKey
-        )
-        log("StunTurnManager HMAC-SHA1 Signatur für \(config.stunTurnHost): \(stunSignature)")
+        // Fetch live STUN/TURN credentials from DisplayNote in background for WebRTC
+        Task { [weak self] in
+            guard let self else { return }
+            let creds = await StunTurnClient.fetchCredentials(config: config)
+            let servers = StunTurnClient.buildRTCIceServers(from: creds, fallbackStunURL: config.stunURL)
+            self.webRTCManager.configureIceServers(servers)
+            if let creds {
+                self.log("STUN/TURN REST API OK: \(creds.uris.count) Server geladen.")
+            } else {
+                self.log("Nutze Fallback STUN-Server: \(config.stunURL)", level: .warn)
+            }
+        }
 
         switch route {
         case .localLoopbackDemo(let sessionID):
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            activeTransport = .simulated
             establishSimulatedSession(
                 sessionID: sessionID,
-                receiverName: "SMART Board MX Pro (Lokaler Mac-Empfänger)",
-                routeLabel: "Lokaler Loopback-Empfänger (Direct Mac Simulation)",
+                receiverName: "SMART Board MX Pro (Lokaler Mac-Testempfänger)",
+                routeLabel: "Lokaler Loopback-Simulator (Ohne SMART Board)",
                 attendeeName: cleanName,
                 connectAsTeacher: connectAsTeacher,
                 settings: settings
@@ -248,94 +408,456 @@ public final class SignalingClient: NSObject, ObservableObject {
 
         case .directIP(let ipAddress, let port, let rawUInt32):
             phase = .connectingDirectWSS(host: ipAddress, port: port)
-            log("10-stellige ID (\(rawUInt32)) als IPv4 aufgelöst -> Verbinde mit wss://\(ipAddress):\(port)")
-            let connectedLive = await attemptDirectWebSocket(ipAddress: ipAddress, port: port, attendeeName: cleanName, teaToken: teaToken)
-            if connectedLive {
-                establishLiveOrFallbackSession(
+            log("10-stellige Direkt-IP-ID (\(rawUInt32)) -> wss://\(ipAddress):\(port)")
+            do {
+                let connectedMsg = try await connectViaLocalWebSocket(
+                    host: ipAddress,
+                    port: port,
+                    sessionID: normalizedID,
+                    attendeeName: cleanName,
+                    connectAsTeacher: connectAsTeacher,
+                    config: config,
+                    settings: settings
+                )
+                activeTransport = .websocket
+                completeRealSessionConnection(
                     sessionID: normalizedID,
                     receiverName: "SMART Board (\(ipAddress):\(port))",
-                    routeLabel: "Direkt-IP WSS (wss://\(ipAddress):\(port))",
-                    isSimulated: false,
+                    routeLabel: "Direkt-IP Secure WebSocket (wss://\(ipAddress):\(port))",
+                    connectedMessage: connectedMsg,
                     attendeeName: cleanName,
                     connectAsTeacher: connectAsTeacher,
                     settings: settings
                 )
-            } else {
-                log("Keine Antwort auf wss://\(ipAddress):\(port) – aktiviere lokalen SMART-Board-Empfängersimulator für \(ipAddress).")
-                establishSimulatedSession(
-                    sessionID: normalizedID,
-                    receiverName: "SMART Board (\(ipAddress) – Simuliert)",
-                    routeLabel: "Direkt-IP wss://\(ipAddress):\(port) (Lokaler Empfänger-Fallback)",
-                    attendeeName: cleanName,
-                    connectAsTeacher: connectAsTeacher,
-                    settings: settings
-                )
+            } catch {
+                let errMsg = "Direkt-IP-Verbindung zu wss://\(ipAddress):\(port) fehlgeschlagen: \(error.localizedDescription)"
+                log(errMsg, level: .error)
+                cleanupTransports()
+                phase = .error(errMsg)
             }
 
         case .cloudOrMDNS(let sessionID), .roomName(let sessionID):
             phase = .checkingBroadcastREST(sessionID)
-            log("BroadcastManager::checkBroadcastAvailable -> GET \(config.restHost) [X-App-Id: \(config.appId), X-App-Flavour: \(config.flavour)]")
             _ = await checkBroadcastEndpoint(sessionID: sessionID, config: config)
 
             phase = .connectingCloudXMPP(host: config.xmppHost, node: config.xmppNode)
-            log("XMPP/Cloud Signaling -> \(config.xmppHost):\(config.xmppPort) (Node: \(config.xmppNode), Resource: \(config.xmppResource))")
-            try? await Task.sleep(nanoseconds: 400_000_000)
+            log("Verbinde XMPP (STARTTLS + SASL PLAIN) mit \(config.xmppHost):\(config.xmppPort)…")
 
-            establishSimulatedSession(
-                sessionID: sessionID,
-                receiverName: "SMART Board Raum \(sessionID)",
-                routeLabel: "DisplayNote Montage Protokoll (_montage._tcp / \(config.xmppHost))",
-                attendeeName: cleanName,
-                connectAsTeacher: connectAsTeacher,
-                settings: settings
-            )
-        }
-    }
+            let xmpp = XMPPClient()
+            self.xmppClient = xmpp
 
-    private func attemptDirectWebSocket(ipAddress: String, port: UInt16, attendeeName: String, teaToken: String) async -> Bool {
-        guard let url = URL(string: "wss://\(ipAddress):\(port)") else { return false }
-        guard let session = urlSession else { return false }
+            do {
+                let boundJID = try await xmpp.connect(config: config)
+                log("XMPP verbunden & gebunden als \(boundJID)")
 
-        let task = session.webSocketTask(with: url)
-        self.webSocketTask = task
-        task.resume()
+                let receiverInfo = try await xmpp.requestReceiverJid(meetingID: sessionID)
+                log("ReceiverJidIq erhalten -> JID: \(receiverInfo.receiverJID), Status: \(receiverInfo.status), Services: \(receiverInfo.services.count)")
 
-        let joinPayload: [String: Any] = [
-            "type": "join_session",
-            "protocol": "montage.2.49",
-            "flavour": "Smart",
-            "attendeeName": attendeeName,
-            "teaToken": teaToken,
-            "platform": "macOS-arm64-native"
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: joinPayload),
-              let jsonString = String(data: data, encoding: .utf8) else {
-            task.cancel()
-            return false
-        }
+                // Try local WSS endpoints first (exact order from LocalClientMessenger::nextConnectionStep)
+                var connectedViaWSS = false
+                for service in receiverInfo.services {
+                    phase = .connectingDirectWSS(host: service.host, port: service.port)
+                    log("Versuche lokalen Empfänger-WebSocket wss://\(service.host):\(service.port) (\(service.name))…")
+                    do {
+                        let connectedMsg = try await connectViaLocalWebSocket(
+                            host: service.host,
+                            port: service.port,
+                            sessionID: sessionID,
+                            attendeeName: cleanName,
+                            connectAsTeacher: connectAsTeacher,
+                            config: config,
+                            settings: settings,
+                            timeout: 3.0
+                        )
+                        // LocalClientMessenger::onConnected() -> logoutXMPP()
+                        xmpp.disconnect()
+                        self.xmppClient = nil
+                        activeTransport = .websocket
+                        connectedViaWSS = true
 
-        do {
-            _ = try await withThrowingTaskGroup(of: Bool.self) { group in
-                group.addTask {
-                    try await task.send(.string(jsonString))
-                    return true
+                        completeRealSessionConnection(
+                            sessionID: sessionID,
+                            receiverName: "SMART Board (\(service.host):\(service.port))",
+                            routeLabel: "Lokales SMART Board WSS (wss://\(service.host):\(service.port))",
+                            connectedMessage: connectedMsg,
+                            attendeeName: cleanName,
+                            connectAsTeacher: connectAsTeacher,
+                            settings: settings
+                        )
+                        break
+                    } catch {
+                        log("Lokaler WebSocket wss://\(service.host):\(service.port) nicht erreichbar: \(error.localizedDescription)", level: .warn)
+                    }
                 }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: 1_500_000_000)
-                    throw URLError(.timedOut)
+
+                // Fallback to XMPP Montage Signaling if local WSS didn't open (e.g. VLAN separation)
+                if !connectedViaWSS {
+                    log("Kein lokaler WebSocket erreichbar – nutze XMPP-Signaling-Tunnel zu \(receiverInfo.receiverJID).")
+                    activeTransport = .xmpp(receiverJID: receiverInfo.receiverJID)
+                    let connectedMsg = try await connectViaXMPPSignaling(
+                        xmpp: xmpp,
+                        receiverJID: receiverInfo.receiverJID,
+                        sessionID: sessionID,
+                        attendeeName: cleanName,
+                        connectAsTeacher: connectAsTeacher,
+                        config: config,
+                        settings: settings
+                    )
+                    completeRealSessionConnection(
+                        sessionID: sessionID,
+                        receiverName: "SMART Board (\(sessionID))",
+                        routeLabel: "XMPP-Signaling-Tunnel (\(receiverInfo.receiverJID))",
+                        connectedMessage: connectedMsg,
+                        attendeeName: cleanName,
+                        connectAsTeacher: connectAsTeacher,
+                        settings: settings
+                    )
                 }
-                let first = try await group.next() ?? false
-                group.cancelAll()
-                return first
+            } catch {
+                let errMsg = "Verbindung fehlgeschlagen: \(error.localizedDescription)"
+                log(errMsg, level: .error)
+                cleanupTransports()
+                phase = .error(errMsg)
             }
-            log("WSS Handshake erfolgreich an wss://\(ipAddress):\(port) gesendet.")
-            return true
-        } catch {
-            task.cancel()
-            self.webSocketTask = nil
-            return false
         }
     }
+
+    // MARK: - WSS & XMPP Handshakes
+
+    private func connectViaLocalWebSocket(
+        host: String,
+        port: UInt16,
+        sessionID: String,
+        attendeeName: String,
+        connectAsTeacher: Bool,
+        config: SMARTBackendConfig,
+        settings: UserSettings,
+        timeout: TimeInterval = 4.0
+    ) async throws -> [String: Any] {
+        let ws = LocalWebSocketClient()
+        self.localWSClient = ws
+
+        ws.onMessage = { [weak self] json in
+            Task { @MainActor in
+                self?.handleIncomingSignalingMessage(json)
+            }
+        }
+        ws.onDisconnect = { [weak self] reason in
+            Task { @MainActor in
+                guard let self else { return }
+                self.failPendingHandshakes(with: LocalWebSocketClient.WSError.connectionClosed(reason))
+                if case .connected(_, false) = self.phase {
+                    self.log("Empfänger-WebSocket getrennt: \(reason)", level: .warn)
+                    self.webRTCManager.stopCall(sendHangUp: false)
+                    self.phase = .error("Verbindung zum SMART Board getrennt: \(reason)")
+                }
+            }
+        }
+
+        try await ws.connect(host: host, port: port, timeout: timeout)
+
+        // Step 1: local-subscription
+        let subMsg: [String: Any] = [
+            "subject": "local-subscription",
+            "localSubscription": [
+                "uid": clientUID,
+                "channel": sessionID,
+                "flavour": config.flavour
+            ]
+        ]
+        log("WSS -> Sende local-subscription (channel=\(sessionID), flavour=\(config.flavour))")
+        async let waitSub = awaitLocalSubscriptionReply(timeout: 6.0)
+        try await ws.send(jsonObject: subMsg)
+        let subResp = try await waitSub
+        log("WSS <- local-subscription bestätigt: \(subResp["subject"] ?? "ok")")
+
+        // Step 2: connect + node payload
+        let connectMsg = buildConnectPayload(
+            sessionID: sessionID,
+            attendeeName: attendeeName,
+            connectAsTeacher: connectAsTeacher,
+            config: config,
+            settings: settings,
+            isWebSocket: true
+        )
+        log("WSS -> Sende connect (node.name=\(attendeeName), meetingId=\(sessionID))")
+        async let waitConn = awaitMontageConnectedReply(timeout: 8.0)
+        try await ws.send(jsonObject: connectMsg)
+        return try await waitConn
+    }
+
+    private func connectViaXMPPSignaling(
+        xmpp: XMPPClient,
+        receiverJID: String,
+        sessionID: String,
+        attendeeName: String,
+        connectAsTeacher: Bool,
+        config: SMARTBackendConfig,
+        settings: UserSettings
+    ) async throws -> [String: Any] {
+        xmpp.startListening(
+            onSignalingMessage: { [weak self] json in
+                Task { @MainActor in
+                    self?.handleIncomingSignalingMessage(json)
+                }
+            },
+            onDisconnected: { [weak self] reason in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.failPendingHandshakes(with: XMPPError.connectionFailed(reason))
+                    if case .connected(_, false) = self.phase {
+                        self.log("XMPP-Signaling getrennt: \(reason)", level: .warn)
+                        self.webRTCManager.stopCall(sendHangUp: false)
+                        self.phase = .error("XMPP-Verbindung getrennt: \(reason)")
+                    }
+                }
+            }
+        )
+
+        let connectMsg = buildConnectPayload(
+            sessionID: sessionID,
+            attendeeName: attendeeName,
+            connectAsTeacher: connectAsTeacher,
+            config: config,
+            settings: settings,
+            isWebSocket: false
+        )
+        log("XMPP -> Sende connect-to-meeting an \(receiverJID)")
+        async let waitConn = awaitMontageConnectedReply(timeout: 10.0)
+        try await xmpp.sendMontageSignalingJSON(connectMsg, to: receiverJID, clientUID: clientUID)
+        return try await waitConn
+    }
+
+    private func buildConnectPayload(
+        sessionID: String,
+        attendeeName: String,
+        connectAsTeacher: Bool,
+        config: SMARTBackendConfig,
+        settings: UserSettings,
+        isWebSocket: Bool
+    ) -> [String: Any] {
+        let node: [String: Any] = [
+            "uid": clientUID,
+            "name": attendeeName,
+            "width": settings.resolution.width,
+            "height": settings.resolution.height,
+            "deviceOS": "osx",
+            "deviceType": "desktop",
+            "receiver": false,
+            "activeDisplay": false,
+            "montageVersion": config.versionName,
+            "screenLabel": "screen",
+            "audioLabel": "audio",
+            "cameraLabel": "camera",
+            "mutedScreen": false,
+            "mutedMic": true,
+            "touchback-control": settings.touchbackControlEnabled,
+            "viewingActiveDisplay": false,
+            "presentation": false,
+            "teacher": connectAsTeacher ? 1 : 0,
+            "connection-status": 1,
+            "reconnect-allow": true,
+            "preview-screen-allow": true,
+            "webSocket": isWebSocket
+        ]
+
+        return [
+            "subject": "connect",
+            "from": clientUID,
+            "to": "admin-receiver",
+            "source": clientUID,
+            "meetingId": sessionID,
+            "branding": config.flavour,
+            "body": [
+                "node": node
+            ]
+        ]
+    }
+
+    private func awaitLocalSubscriptionReply(timeout: TimeInterval) async throws -> [String: Any] {
+        try await withCheckedThrowingContinuation { continuation in
+            self.localSubscriptionContinuation = continuation
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                if let cont = self?.localSubscriptionContinuation {
+                    self?.localSubscriptionContinuation = nil
+                    cont.resume(throwing: LocalWebSocketClient.WSError.timeout("Keine local-subscription Antwort vom Empfänger"))
+                }
+            }
+        }
+    }
+
+    private func awaitMontageConnectedReply(timeout: TimeInterval) async throws -> [String: Any] {
+        try await withCheckedThrowingContinuation { continuation in
+            self.montageConnectedContinuation = continuation
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                if let cont = self?.montageConnectedContinuation {
+                    self?.montageConnectedContinuation = nil
+                    cont.resume(throwing: LocalWebSocketClient.WSError.timeout("Keine connected_to_montage Antwort vom SMART Board"))
+                }
+            }
+        }
+    }
+
+    private func failPendingHandshakes(with error: Error) {
+        if let sub = localSubscriptionContinuation {
+            localSubscriptionContinuation = nil
+            sub.resume(throwing: error)
+        }
+        if let conn = montageConnectedContinuation {
+            montageConnectedContinuation = nil
+            conn.resume(throwing: error)
+        }
+    }
+
+    // MARK: - Outgoing & Incoming Montage Protocol Dispatch
+
+    public func startScreenSharingStream(settings: UserSettings) async {
+        self.activeSettings = settings
+        guard case .connected(_, let isSim) = phase else { return }
+        if isSim {
+            setLocalPresenting(true)
+            return
+        }
+
+        let fps = settings.highFrameRate60FPS ? 60 : 30
+        let callId = "{\(UUID().uuidString.lowercased())}"
+
+        let activeDisplayMsg: [String: Any] = [
+            "subject": "active-display-change",
+            "target": clientUID,
+            "from": clientUID,
+            "source": clientUID,
+            "to": "admin-receiver",
+            "activate": true
+        ]
+        await sendProtocolJSON(activeDisplayMsg)
+        webRTCManager.startOutgoingCall(callId: callId, resolution: settings.resolution, fps: fps)
+        setLocalPresenting(true)
+    }
+
+    public func stopScreenSharingStream() async {
+        guard case .connected(_, let isSim) = phase else { return }
+        setLocalPresenting(false)
+        if isSim { return }
+
+        webRTCManager.stopCall(sendHangUp: true)
+        let stopDisplayMsg: [String: Any] = [
+            "subject": "active-display-change",
+            "target": clientUID,
+            "from": clientUID,
+            "source": clientUID,
+            "to": "admin-receiver",
+            "activate": false
+        ]
+        await sendProtocolJSON(stopDisplayMsg)
+    }
+
+    private func sendProtocolJSON(_ json: [String: Any]) async {
+        switch activeTransport {
+        case .none, .simulated:
+            return
+        case .websocket:
+            guard let ws = localWSClient else { return }
+            do {
+                try await ws.send(jsonObject: json)
+            } catch {
+                log("WSS Sende-Fehler (\(json["subject"] ?? "?")): \(error.localizedDescription)", level: .warn)
+            }
+        case .xmpp(let receiverJID):
+            guard let xmpp = xmppClient else { return }
+            do {
+                try await xmpp.sendMontageSignalingJSON(json, to: receiverJID, clientUID: clientUID)
+            } catch {
+                log("XMPP Sende-Fehler (\(json["subject"] ?? "?")): \(error.localizedDescription)", level: .warn)
+            }
+        }
+    }
+
+    private func handleIncomingSignalingMessage(_ json: [String: Any]) {
+        guard let subject = json["subject"] as? String else {
+            log("Signaling-Nachricht ohne 'subject' erhalten", level: .warn)
+            return
+        }
+
+        switch subject {
+        case "local-subscription":
+            if let cont = localSubscriptionContinuation {
+                localSubscriptionContinuation = nil
+                let state = (json["localSubscription"] as? [String: Any])?["state"] as? String ?? "ok"
+                if state == "ok" || state.isEmpty {
+                    cont.resume(returning: json)
+                } else {
+                    cont.resume(throwing: LocalWebSocketClient.WSError.connectionClosed("local-subscription abgelehnt: \(state)"))
+                }
+            }
+
+        case "connected_to_montage":
+            if let cont = montageConnectedContinuation {
+                montageConnectedContinuation = nil
+                cont.resume(returning: json)
+            }
+
+        case "connection-refused":
+            let reason = (json["reason"] as? String) ?? "Vom SMART Board abgelehnt"
+            if let cont = montageConnectedContinuation {
+                montageConnectedContinuation = nil
+                cont.resume(throwing: LocalWebSocketClient.WSError.connectionClosed(reason))
+            } else {
+                phase = .error("Verbindung abgelehnt: \(reason)")
+            }
+
+        case "call-up":
+            if let callId = json["callId"] as? String {
+                let fps = activeSettings.highFrameRate60FPS ? 60 : 30
+                log("<- call-up erhalten (\(callId))")
+                webRTCManager.handleIncomingCallUp(callId: callId, resolution: activeSettings.resolution, fps: fps)
+            }
+
+        case "accept-call":
+            if let callId = json["callId"] as? String {
+                log("<- accept-call erhalten (\(callId))")
+                webRTCManager.handleAcceptCall(callId: callId)
+            }
+
+        case "hang-up":
+            let callId = (json["callId"] as? String) ?? ""
+            log("<- hang-up erhalten (\(callId))")
+            webRTCManager.stopCall(sendHangUp: false)
+
+        case "negotiating":
+            let callId = (json["callId"] as? String) ?? ""
+            let type = (json["type"] as? String) ?? ""
+            if type == "candidate" {
+                let cand = (json["candidate"] as? String) ?? ""
+                let sdpMid = (json["id"] as? String) ?? "0"
+                let mLine = Int32((json["label"] as? Int) ?? 0)
+                webRTCManager.handleRemoteIceCandidate(callId: callId, sdpMid: sdpMid, sdpMLineIndex: mLine, candidate: cand)
+            } else if type == "offer" || type == "answer" || type == "pranswer" {
+                let sdp = (json["sdp"] as? String) ?? ""
+                log("<- SDP \(type) erhalten (\(sdp.count) Bytes)")
+                webRTCManager.handleRemoteSDP(callId: callId, type: type, sdp: sdp)
+            }
+
+        case "track-uuid":
+            let trackId = (json["trackId"] as? String) ?? ""
+            log("<- track-uuid erhalten (trackId=\(trackId))")
+
+        case "receiver-disconnect", "client-disconnect":
+            if subject == "receiver-disconnect" {
+                log("SMART Board hat die Sitzung beendet.", level: .warn)
+                webRTCManager.stopCall(sendHangUp: false)
+                cleanupTransports()
+                phase = .error("Das SMART Board hat die Sitzung beendet.")
+            }
+
+        default:
+            log("<- \(subject)")
+        }
+    }
+
+    // MARK: - REST & Live Diagnostic Self-Test
 
     private func checkBroadcastEndpoint(sessionID: String, config: SMARTBackendConfig) async -> Bool {
         guard let url = URL(string: "\(config.restHost)/api/v1/broadcast/\(sessionID)") else { return false }
@@ -349,43 +871,124 @@ public final class SignalingClient: NSObject, ObservableObject {
         do {
             let (_, response) = try await URLSession.shared.data(for: request)
             if let http = response as? HTTPURLResponse {
-                log("BroadcastManager HTTP-Status: \(http.statusCode)")
+                log("BroadcastManager HTTP \(http.statusCode) für \(sessionID)", level: .debug)
                 return (200..<300).contains(http.statusCode)
             }
         } catch {
-            log("BroadcastManager Offline/Fallback: \(error.localizedDescription)")
+            log("BroadcastManager Hinweis: \(error.localizedDescription)", level: .debug)
         }
         return false
+    }
+
+    /// Runs an end-to-end live probe against DisplayNote Cloud servers (`xmpp.displaynote.com:443` & `stun-turn-rest-api.displaynote.com`)
+    /// so the user can verify cloud signaling & STUN/TURN reachability from anywhere.
+    public func runLiveConnectivitySelfTest(config: SMARTBackendConfig) async -> String {
+        var report: [String] = []
+        log("Starte Live-Verbindungstest (XMPP + STUN/TURN)...")
+
+        // 1. STUN/TURN REST API
+        if let creds = await StunTurnClient.fetchCredentials(config: config) {
+            report.append("STUN/TURN REST: OK (\(creds.uris.count) Server, TTL \(creds.ttl)s)")
+        } else {
+            report.append("STUN/TURN REST: FEHLGESCHLAGEN (siehe macmirror.log)")
+        }
+
+        // 2. XMPP STARTTLS + SASL PLAIN + RequestReceiverJidIq("090006")
+        let probeXMPP = XMPPClient()
+        do {
+            let jid = try await probeXMPP.connect(config: config)
+            report.append("XMPP STARTTLS & SASL PLAIN: OK (\(jid))")
+            do {
+                let res = try await probeXMPP.requestReceiverJid(meetingID: "090006")
+                report.append("RequestReceiverJidIq('090006'): Aktiv -> \(res.receiverJID) (\(res.services.count) Services)")
+            } catch let xmppErr as XMPPError {
+                if case .meetingError(let code, let msg) = xmppErr {
+                    report.append("RequestReceiverJidIq('090006'): Server-Antwort HTTP/XMPP \(code) (\(msg))")
+                } else {
+                    report.append("RequestReceiverJidIq: \(xmppErr.localizedDescription)")
+                }
+            }
+            probeXMPP.disconnect()
+        } catch {
+            report.append("XMPP STARTTLS: FEHLER (\(error.localizedDescription))")
+        }
+
+        let summary = report.joined(separator: "\n")
+        log("Live-Test Ergebnis:\n\(summary)")
+        return summary
+    }
+
+    // MARK: - Session Initialization Helpers
+
+    private func completeRealSessionConnection(
+        sessionID: String,
+        receiverName: String,
+        routeLabel: String,
+        connectedMessage: [String: Any],
+        attendeeName: String,
+        connectAsTeacher: Bool,
+        settings: UserSettings
+    ) {
+        if let modMode = connectedMessage["moderatorMode"] as? Bool {
+            self.isModeratorModeEnabled = modMode
+        }
+        var parsedParticipants: [SessionParticipant] = [
+            SessionParticipant(
+                id: clientUID,
+                name: attendeeName,
+                isLocalUser: true,
+                isTeacherOrModerator: connectAsTeacher,
+                isPresenting: false,
+                isInGridView: false,
+                devicePlatform: "macOS Native (arm64)"
+            )
+        ]
+
+        if let nodes = connectedMessage["nodes"] as? [[String: Any]] {
+            for node in nodes {
+                let uid = (node["uid"] as? String) ?? UUID().uuidString
+                if uid == clientUID { continue }
+                let name = (node["name"] as? String) ?? "Teilnehmer"
+                let os = (node["deviceOS"] as? String) ?? ""
+                let dt = (node["deviceType"] as? String) ?? ""
+                let isMod = ((node["teacher"] as? Int) ?? 0) > 0
+                let isPres = (node["activeDisplay"] as? Bool) ?? false
+                parsedParticipants.append(
+                    SessionParticipant(
+                        id: uid,
+                        name: name,
+                        isLocalUser: false,
+                        isTeacherOrModerator: isMod,
+                        isPresenting: isPres,
+                        devicePlatform: "\(os) \(dt)".trimmingCharacters(in: .whitespaces)
+                    )
+                )
+            }
+        }
+
+        self.activeSessionID = sessionID
+        self.connectedReceiverName = receiverName
+        self.isLocalTeacher = connectAsTeacher
+        self.isGridViewEnabled = false
+        self.isRemoteControlActive = false
+        self.participants = parsedParticipants
+
+        self.telemetry.resolution = "\(settings.resolution.width)×\(settings.resolution.height)"
+        self.telemetry.fps = settings.highFrameRate60FPS ? 60 : 30
+        self.telemetry.bitrateKbps = settings.resolution == .p4K ? 8000 : (settings.resolution == .p1080 ? 4044 : 2500)
+        self.telemetry.transportProtocol = activeTransport.descriptionText
+        self.telemetry.audioState = settings.shareSystemAudio
+            ? (settings.muteLocalAudioDuringShare ? "Systemaudio aktiv (Mac lokal stumm)" : "Systemaudio aktiv (48 kHz Stereo)")
+            : "Audio deaktiviert"
+
+        self.phase = .connected(routeDescription: routeLabel, isSimulatedReceiver: false)
+        log("ECHTE Sitzung \(sessionID) verbunden mit \"\(receiverName)\" über \(routeLabel)")
     }
 
     private func establishSimulatedSession(
         sessionID: String,
         receiverName: String,
         routeLabel: String,
-        attendeeName: String,
-        connectAsTeacher: Bool,
-        settings: UserSettings
-    ) {
-        establishLiveOrFallbackSession(
-            sessionID: sessionID,
-            receiverName: receiverName,
-            routeLabel: routeLabel,
-            isSimulated: true,
-            attendeeName: cleanName(attendeeName),
-            connectAsTeacher: connectAsTeacher,
-            settings: settings
-        )
-    }
-
-    private func cleanName(_ name: String) -> String {
-        name.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func establishLiveOrFallbackSession(
-        sessionID: String,
-        receiverName: String,
-        routeLabel: String,
-        isSimulated: Bool,
         attendeeName: String,
         connectAsTeacher: Bool,
         settings: UserSettings
@@ -398,7 +1001,8 @@ public final class SignalingClient: NSObject, ObservableObject {
 
         self.telemetry.resolution = "\(settings.resolution.width)×\(settings.resolution.height)"
         self.telemetry.fps = settings.highFrameRate60FPS ? 60 : 30
-        self.telemetry.bitrateKbps = settings.resolution == .p4K ? 14500 : (settings.resolution == .p1080 ? 6800 : 3400)
+        self.telemetry.bitrateKbps = settings.resolution == .p4K ? 8000 : (settings.resolution == .p1080 ? 4044 : 2500)
+        self.telemetry.transportProtocol = "Lokaler Loopback-Simulator"
         self.telemetry.audioState = settings.shareSystemAudio
             ? (settings.muteLocalAudioDuringShare ? "Systemaudio aktiv (Mac lokal stumm)" : "Systemaudio aktiv (48 kHz Stereo)")
             : "Audio deaktiviert"
@@ -429,7 +1033,6 @@ public final class SignalingClient: NSObject, ObservableObject {
                 isTeacherOrModerator: false,
                 isPresenting: false,
                 isInGridView: false,
-                isAwaitingApproval: false,
                 devicePlatform: "macOS 14"
             )
         ]
@@ -459,17 +1062,36 @@ public final class SignalingClient: NSObject, ObservableObject {
             ]
         }
 
-        self.phase = .connected(routeDescription: routeLabel, isSimulatedReceiver: isSimulated)
-        log("Sitzung \(sessionID) verbunden mit \"\(receiverName)\" [Moderator/Lehrer: \(connectAsTeacher ? "Ja" : "Nein")]")
+        self.phase = .connected(routeDescription: routeLabel, isSimulatedReceiver: true)
+        log("DEMO-Sitzung \(sessionID) verbunden mit \"\(receiverName)\" [Moderator/Lehrer: \(connectAsTeacher ? "Ja" : "Nein")]")
+    }
+
+    private func cleanupTransports() {
+        failPendingHandshakes(with: LocalWebSocketClient.WSError.connectionClosed("Verbindung getrennt"))
+        localWSClient?.disconnect()
+        localWSClient = nil
+        xmppClient?.disconnect()
+        xmppClient = nil
+        activeTransport = .none
     }
 
     public func disconnect() {
-        webSocketTask?.cancel(with: .normalClosure, reason: nil)
-        webSocketTask = nil
+        if case .connected(_, let isSim) = phase, !isSim {
+            let msg: [String: Any] = [
+                "subject": "disconnect",
+                "from": clientUID,
+                "to": "admin-receiver",
+                "source": clientUID
+            ]
+            Task { await sendProtocolJSON(msg) }
+        }
+        webRTCManager.stopCall(sendHangUp: false)
+        cleanupTransports()
         activeSessionID = ""
         connectedReceiverName = ""
         isGridViewEnabled = false
         isRemoteControlActive = false
+        webRTCConnectionState = "Bereit"
         phase = .disconnected
         log("Verbindung getrennt.")
     }
@@ -577,23 +1199,6 @@ public final class SignalingClient: NSObject, ObservableObject {
         if let idx = sharedItems.firstIndex(where: { $0.id == id }) {
             let removed = sharedItems.remove(at: idx)
             log("Geteiltes Element entfernt: \(removed.title)")
-        }
-    }
-}
-
-/// Handles self-signed certificates on SMART Board receivers (`wss://<ip>:8443` with `montage_client.crt`),
-/// matching `LocalClientMessenger::ignoreSslErrors()`.
-private final class SelfSignedTLSDelegate: NSObject, URLSessionDelegate {
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
         }
     }
 }

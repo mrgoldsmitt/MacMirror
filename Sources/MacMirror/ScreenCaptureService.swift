@@ -68,6 +68,15 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
     private var cachedShareableContent: SCShareableContent?
     private var fallbackCaptureTimer: Timer?
     private var fallbackTickCount: Int = 0
+    private let logger = FileLogger.shared
+    private let rawCallbackBox = RawVideoCallbackBox()
+
+    /// Thread-safe callback delivering every captured `CVPixelBuffer` + nanosecond timestamp directly from
+    /// ScreenCaptureKit's video queue into `WebRTCManager` at up to 60 FPS.
+    public var onRawVideoBuffer: (@Sendable (CVPixelBuffer, Int64) -> Void)? {
+        get { rawCallbackBox.callback }
+        set { rawCallbackBox.callback = newValue }
+    }
 
     public override init() {
         super.init()
@@ -171,9 +180,11 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
             self.availableWindows = windows
             self.hasScreenRecordingPermission = true
             self.lastCaptureError = nil
+            logger.log(.debug, category: "Capture", "SCShareableContent aktualisiert: \(displays.count) Displays, \(windows.count) Fenster.")
         } catch {
             // Permission may not be granted yet; fallback NSScreen list remains populated
             self.lastCaptureError = "ScreenCaptureKit Berechtigung ausstehend (\(error.localizedDescription))"
+            logger.log(.warn, category: "Capture", "SCShareableContent fehlgeschlagen: \(error.localizedDescription)")
         }
     }
 
@@ -183,6 +194,7 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
         await stopCapture()
         lastCaptureError = nil
         isPaused = false
+        rawCallbackBox.isPaused = false
         capturedFrameCount = 0
 
         // Explicitly request Screen Recording access if not yet granted and re-query SCShareableContent
@@ -196,6 +208,7 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
             // Start continuous live fallback timer so DEMO and real sessions still render a live moving stream
             isCapturing = true
             captureBackendDescription = "CoreGraphics Live-Capture Timer (Berechtigung in Systemeinstellungen prüfen)"
+            logger.log(.warn, category: "Capture", "SCShareableContent nil -> starte CoreGraphics Live-Fallback-Timer.")
             startContinuousFallbackTimer(settings: settings)
             return
         }
@@ -214,6 +227,7 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
         } else {
             isCapturing = true
             captureBackendDescription = "CoreGraphics Live-Capture Fallback"
+            logger.log(.warn, category: "Capture", "Keine Display-Quelle in SCShareableContent -> Fallback-Timer.")
             startContinuousFallbackTimer(settings: settings)
             return
         }
@@ -221,6 +235,7 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
         let streamConfig = SCStreamConfiguration()
         streamConfig.width = settings.resolution.width
         streamConfig.height = settings.resolution.height
+        streamConfig.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
         streamConfig.queueDepth = 6
         streamConfig.showsCursor = true
@@ -229,19 +244,24 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
         streamConfig.sampleRate = 48000
         streamConfig.channelCount = 2
 
-        let output = CaptureStreamOutput { [weak self] image, fps in
-            Task { @MainActor in
-                guard let self, !self.isPaused else { return }
-                self.latestPreviewImage = image
-                self.measuredFPS = fps
-                self.capturedFrameCount += 1
+        let callbackBox = self.rawCallbackBox
+        let output = CaptureStreamOutput(
+            rawCallbackBox: callbackBox,
+            onPreviewFrame: { [weak self] image, fps, frameDelta in
+                Task { @MainActor in
+                    guard let self, !self.isPaused else { return }
+                    self.latestPreviewImage = image
+                    self.measuredFPS = fps
+                    self.capturedFrameCount += frameDelta
+                }
+            },
+            onAudioPeak: { [weak self] peak in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.audioPeakLevel = self.isAudioMuted ? 0.0 : peak
+                }
             }
-        } onAudioPeak: { [weak self] peak in
-            Task { @MainActor in
-                guard let self else { return }
-                self.audioPeakLevel = self.isAudioMuted ? 0.0 : peak
-            }
-        }
+        )
 
         do {
             let stream = SCStream(filter: filter, configuration: streamConfig, delegate: output)
@@ -250,6 +270,7 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
                 try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: DispatchQueue(label: "com.smarttech.macmirror.audio", qos: .userInteractive))
             } catch {
                 // On some macOS configs audio output attachment can fail if no audio device is active; continue with screen stream
+                logger.log(.warn, category: "Capture", "Audio-Stream nicht verfügbar (\(error.localizedDescription)) – Video läuft weiter.")
                 streamConfig.capturesAudio = false
             }
             try await stream.startCapture()
@@ -259,10 +280,12 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
             self.hasScreenRecordingPermission = true
             self.captureBackendDescription = "ScreenCaptureKit SCStream (\(settings.resolution.rawValue) @ \(targetFPS) FPS)"
             self.lastCaptureError = nil
+            logger.log(.info, category: "Capture", "SCStream gestartet: \(settings.resolution.width)x\(settings.resolution.height) @ \(targetFPS) FPS (Audio: \(streamConfig.capturesAudio))")
         } catch {
             self.lastCaptureError = "SCStream Hinweis: \(error.localizedDescription) – Live-Timer aktiv"
             self.isCapturing = true
             self.captureBackendDescription = "CoreGraphics Live-Capture Timer (Fallback)"
+            logger.log(.error, category: "Capture", "SCStream startCapture fehlgeschlagen: \(error.localizedDescription)")
             startContinuousFallbackTimer(settings: settings)
         }
     }
@@ -299,6 +322,8 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
     public func togglePause() {
         guard isCapturing else { return }
         isPaused.toggle()
+        rawCallbackBox.isPaused = isPaused
+        logger.log(.info, category: "Capture", isPaused ? "Bildschirmaufnahme pausiert." : "Bildschirmaufnahme fortgesetzt.")
     }
 
     public func toggleAudioMute() {
@@ -306,11 +331,14 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
         if isAudioMuted {
             audioPeakLevel = 0.0
         }
+        logger.log(.info, category: "Capture", "Systemaudio -> \(isAudioMuted ? "Stummgeschaltet" : "Aktiv")")
     }
 
     public func stopCapture() async {
+        let wasCapturing = isCapturing
         fallbackCaptureTimer?.invalidate()
         fallbackCaptureTimer = nil
+        rawCallbackBox.isPaused = true
         if let stream = scStream {
             try? await stream.stopCapture()
         }
@@ -321,6 +349,9 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
         measuredFPS = 0
         audioPeakLevel = 0.0
         captureBackendDescription = "Gestoppt"
+        if wasCapturing {
+            logger.log(.info, category: "Capture", "Bildschirmaufnahme gestoppt (Frames gesamt: \(capturedFrameCount)).")
+        }
     }
 
     /// Captures a high-resolution PNG screenshot of the current shared screen + annotations (`ShareScreenToolbar.qml` Capture button).
@@ -377,18 +408,39 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
     }
 }
 
+private final class RawVideoCallbackBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _callback: (@Sendable (CVPixelBuffer, Int64) -> Void)?
+    private var _isPaused: Bool = false
+
+    var callback: (@Sendable (CVPixelBuffer, Int64) -> Void)? {
+        get { lock.withLock { _callback } }
+        set { lock.withLock { _callback = newValue } }
+    }
+
+    var isPaused: Bool {
+        get { lock.withLock { _isPaused } }
+        set { lock.withLock { _isPaused = newValue } }
+    }
+}
+
 private final class CaptureStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate {
-    private let onVideoFrame: (NSImage, Int) -> Void
+    private let rawCallbackBox: RawVideoCallbackBox
+    private let onPreviewFrame: (NSImage, Int, Int) -> Void
     private let onAudioPeak: (Float) -> Void
     private let ciContext = CIContext()
     private var lastFrameTimestamp: CFTimeInterval = 0
+    private var lastPreviewRenderTimestamp: CFTimeInterval = 0
+    private var accumulatedFramesSincePreview: Int = 0
     private var rollingFPS: Int = 60
 
     init(
-        onVideoFrame: @escaping (NSImage, Int) -> Void,
+        rawCallbackBox: RawVideoCallbackBox,
+        onPreviewFrame: @escaping (NSImage, Int, Int) -> Void,
         onAudioPeak: @escaping (Float) -> Void
     ) {
-        self.onVideoFrame = onVideoFrame
+        self.rawCallbackBox = rawCallbackBox
+        self.onPreviewFrame = onPreviewFrame
         self.onAudioPeak = onAudioPeak
     }
 
@@ -398,6 +450,8 @@ private final class CaptureStreamOutput: NSObject, SCStreamOutput, SCStreamDeleg
         switch type {
         case .screen:
             guard let pixelBuffer = sampleBuffer.imageBuffer else { return }
+            if rawCallbackBox.isPaused { return }
+
             let now = CACurrentMediaTime()
             if lastFrameTimestamp > 0 {
                 let dt = now - lastFrameTimestamp
@@ -408,12 +462,27 @@ private final class CaptureStreamOutput: NSObject, SCStreamOutput, SCStreamDeleg
             }
             lastFrameTimestamp = now
 
-            let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-            let width = CVPixelBufferGetWidth(pixelBuffer)
-            let height = CVPixelBufferGetHeight(pixelBuffer)
-            if let cgImage = ciContext.createCGImage(ciImage, from: CGRect(x: 0, y: 0, width: width, height: height)) {
-                let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
-                onVideoFrame(nsImage, rollingFPS)
+            // 1. Zero-copy raw CVPixelBuffer delivery to WebRTC at full native 60 FPS
+            if let rawCb = rawCallbackBox.callback {
+                let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                let ptsNs = Int64(CMTimeGetSeconds(pts) * 1_000_000_000.0)
+                rawCb(pixelBuffer, ptsNs > 0 ? ptsNs : Int64(now * 1_000_000_000.0))
+            }
+
+            // 2. Throttle local NSImage preview conversion to ~15 FPS so MainActor stays responsive
+            accumulatedFramesSincePreview += 1
+            if now - lastPreviewRenderTimestamp >= 0.066 || lastPreviewRenderTimestamp == 0 {
+                lastPreviewRenderTimestamp = now
+                let frameDelta = accumulatedFramesSincePreview
+                accumulatedFramesSincePreview = 0
+
+                let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+                let width = CVPixelBufferGetWidth(pixelBuffer)
+                let height = CVPixelBufferGetHeight(pixelBuffer)
+                if let cgImage = ciContext.createCGImage(ciImage, from: CGRect(x: 0, y: 0, width: width, height: height)) {
+                    let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
+                    onPreviewFrame(nsImage, rollingFPS, frameDelta)
+                }
             }
 
         case .audio:

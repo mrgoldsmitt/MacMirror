@@ -2,11 +2,12 @@
 
 [![Platform: macOS 13+ (Apple Silicon arm64)](https://img.shields.io/badge/Platform-macOS%2013%2B%20(native%20arm64)-purple.svg)](https://github.com/mrgoldsmitt/MacMirror)
 [![Swift 5.9+](https://img.shields.io/badge/Swift-5.9%2B-orange.svg)](https://swift.org)
+[![WebRTC M158 arm64](https://img.shields.io/badge/WebRTC-M158%20arm64-green.svg)](https://github.com/stasel/WebRTC)
 [![License: CC BY-NC 4.0](https://img.shields.io/badge/License-CC%20BY--NC%204.0-blue.svg)](https://creativecommons.org/licenses/by-nc/4.0/)
 
-**MacMirror (`SMART Mirror Native.app`)** ist eine vollständig native macOS-Neuentwicklung (`arm64` Apple Silicon, Swift, SwiftUI, AppKit, `ScreenCaptureKit`, `CryptoKit`, `Network.framework`) der **SMART Mirror App** (`v2.49.1.50573`).
+**MacMirror (`SMART Mirror Native.app`)** ist eine vollständig native macOS-Neuentwicklung (`arm64` Apple Silicon, Swift, SwiftUI, AppKit, `ScreenCaptureKit`, `CryptoKit`, `Network.framework`, natives `WebRTC.framework` M158) der **SMART Mirror App** (`v2.49.1.50573`).
 
-Das Projekt entstand durch eine systematische Reverse-Engineering-Analyse der originalen x86_64-Qt6-Binärdatei mithilfe von **REA (`reverse-engineer-anything`)** und **Ghidra 12.1.4**, um sämtliche macOS-Architekturfehler, Rosetta-2-Flaschenhälse, deaktivierte macOS-Funktionen (60 FPS, Systemaudio-Stummschaltung, macOS-System-Proxys) und Whiteboard-Darstellungsfehler auf modernen Macs zu beheben.
+Das Projekt entstand durch eine systematische Reverse-Engineering-Analyse der originalen x86_64-Qt6-Binärdatei mithilfe von **REA (`reverse-engineer-anything`)** und **Ghidra 12.1.4**, um sämtliche macOS-Architekturfehler, Rosetta-2-Flaschenhälse, deaktivierte macOS-Funktionen (60 FPS, Systemaudio-Stummschaltung, macOS-System-Proxys) und Whiteboard-Darstellungsfehler auf modernen Macs zu beheben – inklusive vollständig rekonstruiertem **DisplayNote Montage XMPP/WSS/WebRTC-Protokoll**.
 
 ---
 
@@ -27,7 +28,7 @@ Das Projekt entstand durch eine systematische Reverse-Engineering-Analyse der or
 
 ---
 
-## 🔍 Rekonstruierte Protokoll- & Krypto-Architektur
+## 🔍 Rekonstruierte Protokoll- & Krypto-Architektur (v1.1.0)
 
 1. **`ClientSettings.dn` (AES-256-CBC)**:
    - Schlüsselableitung: `SHA256(QSslKey::toPem(":/certificates/montagebox_key-nopass.pem"))`
@@ -35,10 +36,11 @@ Das Projekt entstand durch eine systematische Reverse-Engineering-Analyse der or
    - Entschlüsselte Endpunkte: `xmpp.displaynote.com:443` (Node `mco.2.49`), `https://montage.displaynote.com`, `https://stun-turn-rest-api.displaynote.com`, `stun:stun.l.google.com:19302`.
 2. **`TEA::encrypt` / `TEA::decrypt` (32-Runden Tiny Encryption Algorithm)**:
    - `delta = 0x9e3779b9`, Key = `"Please enter here your installer code"`, Big-Endian 32-Bit-Packing mit Längenpräfix.
-3. **`MeetingIDFactory`**:
-   - **10-stellige Sitzungs-ID**: Kodiert eine 32-Bit-IPv4-Adresse (z. B. `3232235826` $\leftrightarrow$ `192.168.1.50`) für direkte lokale Secure-WebSocket-Verbindungen (`wss://<ip>:8443`).
-   - **6–8-stellige Sitzungs-ID & Raumnamen**: Bonjour mDNS (`_montage._tcp.local.`) + DisplayNote Cloud/XMPP-Signaling.
-   - **`DEMO`-Modus**: Integrierter lokaler Loopback-Empfänger mit automatischem Live-Screen-Capture zum sofortigen Testen auf dem Mac ohne physisches SMART Board.
+3. **`MeetingIDFactory` & Echtes DisplayNote Montage Signaling (`SignalingClient`)**:
+   - **6–8-stellige Sitzungs-ID & Raumnamen (`XMPPClient`)**: Echter RFC 6120 XMPP-Client über `CFStream` mit **STARTTLS** (`xmpp.displaynote.com:443`), `SASL PLAIN` (`\0mco.2.49\0LL1npSzYin7scJ8R`), Resource Bind (`X/{UUID}`), `RequestReceiverJidIq` an `meetings.swoodle.service.xmpp.displaynote.com` sowie automatischem `<montage-signaling>`-Tunnel als Fallback bei getrennten VLANs.
+   - **10-stellige Sitzungs-ID & lokale Empfänger (`LocalWebSocketClient`)**: Direkt-IP-Auflösung (32-Bit-IPv4 $\leftrightarrow$ 10-stellige ID) und lokaler Secure WebSocket (`wss://<ip>:<port>`) mit Binary-WebSocket-Frames (`local-subscription` $\rightarrow$ `connect` $\rightarrow$ `connected_to_montage`) inkl. Akzeptanz selbstsignierter Empfängerzertifikate.
+   - **Natives WebRTC-Streaming (`WebRTCManager` + `StunTurnClient`)**: Dynamische TURN/STUN-Credentials via `stun-turn-rest-api.displaynote.com` (`x-stunturn-rnd` + HMAC-SHA1 `x-stunturn-rnd-sig`), natives `arm64` **`WebRTC.framework` (M158)** (`RTCPeerConnectionFactory`, `RTCVideoSource(forScreenCast: true)`, `RTCCVPixelBuffer`), DisplayNote Signaling (`call-up`, `accept-call`, `negotiating`, `track-uuid`), Zielbitrate `4044 kbps` bei 1080p.
+   - **`DEMO` / `000000`-Modus & Diagnose-Logging (`FileLogger`)**: Nur `DEMO` / `000000` nutzt den lokalen Simulator (kein stilles Simulator-Fallback mehr bei echten IDs). Persistentes Rotations-Log unter `~/Library/Application Support/SMARTMirrorNative/logs/macmirror.log` plus eingebauter **Live-Verbindungstest (XMPP + STUN/TURN)** in der UI.
 
 ---
 

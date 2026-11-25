@@ -47,4 +47,84 @@ final class MacMirrorTests: XCTestCase {
         XCTAssertEqual(inferred, .zip, "ZIP files must resolve to MediaType.zip (fixing SharedItemsPanel.qml:306 bug)")
         XCTAssertEqual(inferred.categoryTab, .other)
     }
+
+    func testXMPPReceiverJidXMLParsingSuccessAnd404Error() throws {
+        let successXML = """
+        <iq from='meetings.swoodle.service.xmpp.displaynote.com' to='mco.2.49@xmpp.displaynote.com/X/TEST' type='result' id='req_1'>
+          <meetings xmlns='https://www.swoopit.com/ns/meetings' ts='1795635828401'>
+            <receiver-jid meeting-id='090006' meeting-unique-id='uuid-1234' receiver-jid='rx-090006@xmpp.displaynote.com/Board' status='active' branding='Smart'>
+              <services>
+                <service name='websocket' host='10.20.30.40' port='8443'/>
+                <service name='websocket-alt' host='192.168.178.10' port='8443'/>
+              </services>
+            </receiver-jid>
+          </meetings>
+        </iq>
+        """
+        let parsed = try XMPPClient.parseReceiverJidResponse(xml: successXML)
+        XCTAssertEqual(parsed.meetingID, "090006")
+        XCTAssertEqual(parsed.meetingUUID, "uuid-1234")
+        XCTAssertEqual(parsed.receiverJID, "rx-090006@xmpp.displaynote.com/Board")
+        XCTAssertEqual(parsed.status, "active")
+        XCTAssertEqual(parsed.branding, "Smart")
+        XCTAssertEqual(parsed.services.count, 2)
+        XCTAssertEqual(parsed.services[0], XMPPServiceDefinition(name: "websocket", host: "10.20.30.40", port: 8443))
+        XCTAssertEqual(parsed.services[1], XMPPServiceDefinition(name: "websocket-alt", host: "192.168.178.10", port: 8443))
+
+        let error404XML = """
+        <iq to='mco.2.49@xmpp.displaynote.com/X/TEST' from='meetings.swoodle.service.xmpp.displaynote.com' type='error' id='req_1'>
+          <error code='404' type='cancel'>
+            <item-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/>
+            <meetings xmlns='https://www.swoopit.com/ns/meetings' ts='1795635828401' type='error'>Meeting not found: 090006</meetings>
+          </error>
+        </iq>
+        """
+        XCTAssertThrowsError(try XMPPClient.parseReceiverJidResponse(xml: error404XML)) { err in
+            guard case XMPPError.meetingError(let code, let message) = err else {
+                XCTFail("Expected XMPPError.meetingError, got \(err)")
+                return
+            }
+            XCTAssertEqual(code, 404)
+            XCTAssertTrue(message.contains("090006"))
+        }
+    }
+
+    func testFileLoggerWritesPersistentLogToDisk() {
+        let marker = "UNIT_TEST_LOG_MARKER_\(UUID().uuidString)"
+        FileLogger.shared.logSync(.info, category: "Tests", marker)
+        let recent = FileLogger.shared.recentLines(limit: 50)
+        XCTAssertTrue(recent.contains(where: { $0.contains(marker) }), "Log marker should be persisted in \(FileLogger.shared.logFileURL.path)")
+    }
+
+    func testLiveStunTurnCredentialsFetch() async {
+        let config = AppConfigManager.shared.backendConfig
+        let creds = await StunTurnClient.fetchCredentials(config: config)
+        XCTAssertNotNil(creds, "Live STUN/TURN REST API should return valid credentials")
+        if let creds {
+            XCTAssertFalse(creds.username.isEmpty)
+            XCTAssertFalse(creds.password.isEmpty)
+            XCTAssertFalse(creds.uris.isEmpty)
+        }
+    }
+
+    func testLiveXMPPStartTLSAndRequestReceiverJid090006() async throws {
+        let config = AppConfigManager.shared.backendConfig
+        let client = XMPPClient()
+        let boundJID = try await client.connect(config: config)
+        XCTAssertTrue(boundJID.contains("mco.2.49@xmpp.displaynote.com/X/"), "Expected bound JID, got \(boundJID)")
+
+        do {
+            let res = try await client.requestReceiverJid(meetingID: "090006")
+            XCTAssertFalse(res.receiverJID.isEmpty)
+        } catch let error as XMPPError {
+            // Since we are outside the work network and session 090006 is inactive, server returns 404 Meeting not found
+            if case .meetingError(let code, let message) = error {
+                XCTAssertEqual(code, 404, "Expected HTTP/XMPP 404 for inactive meeting, got \(code): \(message)")
+                XCTAssertTrue(message.contains("090006"))
+            } else {
+                XCTFail("Expected clean server response or 404 MeetingError, got XMPPError: \(error)")
+            }
+        }
+        client.disconnect()
+    }
 }

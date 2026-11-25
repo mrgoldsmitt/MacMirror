@@ -10,9 +10,15 @@ let package = Package(
     products: [
         .executable(name: "SMARTMirrorNative", targets: ["MacMirror"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/stasel/WebRTC.git", exact: "158.0.0")
+    ],
     targets: [
         .executableTarget(
             name: "MacMirror",
+            dependencies: [
+                .product(name: "WebRTC", package: "WebRTC")
+            ],
             path: "Sources/MacMirror",
             resources: [
                 .copy("Resources/Assets"),
