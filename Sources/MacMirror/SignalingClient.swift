@@ -196,6 +196,10 @@ public final class SignalingClient: NSObject, ObservableObject {
     @Published public var telemetry = StreamTelemetryStats()
     @Published public private(set) var protocolLog: [String] = []
     @Published public private(set) var webRTCConnectionState: String = "Bereit"
+    @Published public private(set) var activeDisplayAllowed: Bool = true
+
+    public var onRemoteStartShareRequested: (@MainActor () async -> Void)?
+    public var onRemoteStopShareRequested: (@MainActor () async -> Void)?
 
     private let logger = FileLogger.shared
     private let webRTCManager = WebRTCManager()
@@ -722,17 +726,21 @@ public final class SignalingClient: NSObject, ObservableObject {
         }
 
         let fps = settings.highFrameRate60FPS ? 60 : 30
-        let callId = "{\(UUID().uuidString.lowercased())}"
+        let callId = UUID().uuidString.lowercased()
 
-        let activeDisplayMsg: [String: Any] = [
-            "subject": "active-display-change",
-            "target": clientUID,
-            "from": clientUID,
-            "source": clientUID,
-            "to": "admin-receiver",
-            "activate": true
-        ]
-        await sendProtocolJSON(activeDisplayMsg)
+        if activeDisplayAllowed {
+            let activeDisplayMsg: [String: Any] = [
+                "subject": "active-display-change",
+                "target": clientUID,
+                "from": clientUID,
+                "source": clientUID,
+                "to": "admin-receiver",
+                "activate": true
+            ]
+            await sendProtocolJSON(activeDisplayMsg)
+        } else {
+            log("Empfänger meldete activeDisplayAllow=false – starte direkt WebRTC call-up.", level: .debug)
+        }
         webRTCManager.startOutgoingCall(callId: callId, resolution: settings.resolution, fps: fps)
         setLocalPresenting(true)
     }
@@ -743,15 +751,17 @@ public final class SignalingClient: NSObject, ObservableObject {
         if isSim { return }
 
         webRTCManager.stopCall(sendHangUp: true)
-        let stopDisplayMsg: [String: Any] = [
-            "subject": "active-display-change",
-            "target": clientUID,
-            "from": clientUID,
-            "source": clientUID,
-            "to": "admin-receiver",
-            "activate": false
-        ]
-        await sendProtocolJSON(stopDisplayMsg)
+        if activeDisplayAllowed {
+            let stopDisplayMsg: [String: Any] = [
+                "subject": "active-display-change",
+                "target": clientUID,
+                "from": clientUID,
+                "source": clientUID,
+                "to": "admin-receiver",
+                "activate": false
+            ]
+            await sendProtocolJSON(stopDisplayMsg)
+        }
     }
 
     private func sendProtocolJSON(_ json: [String: Any]) async {
@@ -812,6 +822,10 @@ public final class SignalingClient: NSObject, ObservableObject {
             if let callId = json["callId"] as? String {
                 let fps = activeSettings.highFrameRate60FPS ? 60 : 30
                 log("<- call-up erhalten (\(callId))")
+                let alreadyPresenting = participants.first(where: { $0.isLocalUser })?.isPresenting ?? false
+                if !alreadyPresenting {
+                    Task { await self.onRemoteStartShareRequested?() }
+                }
                 webRTCManager.handleIncomingCallUp(callId: callId, resolution: activeSettings.resolution, fps: fps)
             }
 
@@ -825,6 +839,38 @@ public final class SignalingClient: NSObject, ObservableObject {
             let callId = (json["callId"] as? String) ?? ""
             log("<- hang-up erhalten (\(callId))")
             webRTCManager.stopCall(sendHangUp: false)
+            setLocalPresenting(false)
+            Task { await self.onRemoteStopShareRequested?() }
+
+        case "active-display-response":
+            let success = (json["body"] as? [String: Any])?["success"] as? Bool ?? false
+            log("<- active-display-response (success=\(success))")
+
+        case "presentation":
+            let body = json["body"] as? [String: Any]
+            let msg = (body?["message"] as? String) ?? ""
+            let presId = (body?["presentationId"] as? String) ?? ""
+            log("<- presentation (\(msg), id=\(presId))")
+            if msg == "invite" {
+                if !presId.isEmpty {
+                    let reply: [String: Any] = [
+                        "subject": "result-presentation",
+                        "from": clientUID,
+                        "source": clientUID,
+                        "to": "admin-receiver",
+                        "dest": "admin-receiver",
+                        "body": [
+                            "presentationId": presId,
+                            "message": "accept",
+                            "success": true
+                        ]
+                    ]
+                    Task { await self.sendProtocolJSON(reply) }
+                }
+                Task { await self.onRemoteStartShareRequested?() }
+            } else if msg == "kick" || msg == "leave" {
+                Task { await self.onRemoteStopShareRequested?() }
+            }
 
         case "negotiating":
             let callId = (json["callId"] as? String) ?? ""
@@ -932,6 +978,8 @@ public final class SignalingClient: NSObject, ObservableObject {
         if let modMode = connectedMessage["moderatorMode"] as? Bool {
             self.isModeratorModeEnabled = modMode
         }
+        self.activeDisplayAllowed = (connectedMessage["activeDisplayAllow"] as? Bool) ?? true
+
         var parsedParticipants: [SessionParticipant] = [
             SessionParticipant(
                 id: clientUID,
@@ -944,7 +992,9 @@ public final class SignalingClient: NSObject, ObservableObject {
             )
         ]
 
-        if let nodes = connectedMessage["nodes"] as? [[String: Any]] {
+        let rawNodes = (connectedMessage["body"] as? [String: Any])?["nodes"] as? [[String: Any]]
+            ?? (connectedMessage["nodes"] as? [[String: Any]])
+        if let nodes = rawNodes {
             for node in nodes {
                 let uid = (node["uid"] as? String) ?? UUID().uuidString
                 if uid == clientUID { continue }
@@ -1091,6 +1141,7 @@ public final class SignalingClient: NSObject, ObservableObject {
         connectedReceiverName = ""
         isGridViewEnabled = false
         isRemoteControlActive = false
+        activeDisplayAllowed = true
         webRTCConnectionState = "Bereit"
         phase = .disconnected
         log("Verbindung getrennt.")

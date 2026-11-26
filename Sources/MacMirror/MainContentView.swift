@@ -120,6 +120,16 @@ public struct MainContentView: View {
             if !configManager.userSettings.lastSessionID.isEmpty {
                 sessionIDInput = configManager.userSettings.lastSessionID
             }
+            signalingClient.onRemoteStartShareRequested = {
+                if !captureService.isCapturing {
+                    await startScreenSharing()
+                }
+            }
+            signalingClient.onRemoteStopShareRequested = {
+                if captureService.isCapturing {
+                    await stopScreenSharingIfNeeded()
+                }
+            }
             discoveryService.startDiscovery()
             Task {
                 await captureService.refreshShareableSources()
@@ -636,9 +646,18 @@ public struct MainContentView: View {
                         }
                     }
                     if case .connected(let routeDesc, _) = signalingClient.phase {
-                        Text(routeDesc)
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
+                        HStack(spacing: 10) {
+                            Text(routeDesc)
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                            Text("• \(signalingClient.webRTCConnectionState)")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(
+                                    signalingClient.webRTCConnectionState.contains("Verbunden") || signalingClient.webRTCConnectionState.contains("Abgeschlossen")
+                                        ? SMARTTheme.successGreen
+                                        : SMARTTheme.brandPurple
+                                )
+                        }
                     }
                 }
 
@@ -700,6 +719,48 @@ public struct MainContentView: View {
                 RoundedRectangle(cornerRadius: 14)
                     .fill(Color(NSColor.controlBackgroundColor))
             )
+
+            if !captureService.hasScreenRecordingPermission {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 18))
+                        .foregroundColor(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isDE
+                             ? "macOS-Bildschirmaufnahme-Berechtigung fehlt"
+                             : "macOS Screen Recording Permission Missing")
+                            .font(.system(size: 13, weight: .bold))
+                        Text(isDE
+                             ? "Nach einem Update muss „SMART Mirror Native“ in Systemeinstellungen → Datenschutz & Sicherheit → Bildschirm- & Systemaudioaufnahme ggf. aus- und wieder eingeschaltet (oder entfernt & neu hinzugefügt) werden."
+                             : "After an app update, toggle SMART Mirror Native off/on (or remove & re-add it) in System Settings → Privacy & Security → Screen & System Audio Recording.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button(isDE ? "Systemeinstellungen öffnen" : "Open System Settings") {
+                        captureService.requestPermissionsIfNeeded()
+                        captureService.openSystemSettingsScreenRecording()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+
+                    Button(isDE ? "Erneut prüfen" : "Re-check") {
+                        Task { await captureService.refreshShareableSources() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(12)
+                .background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(Color.orange.opacity(0.12))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+                )
+            }
 
             // Main Stage: Live Screen Preview / Grid View + Whiteboard Controls
             HStack(spacing: 18) {

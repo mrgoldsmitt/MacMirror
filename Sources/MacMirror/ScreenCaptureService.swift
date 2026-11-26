@@ -69,6 +69,7 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
     private var fallbackCaptureTimer: Timer?
     private var fallbackTickCount: Int = 0
     private let logger = FileLogger.shared
+    private let fallbackCIContext = CIContext()
     private let rawCallbackBox = RawVideoCallbackBox()
 
     /// Thread-safe callback delivering every captured `CVPixelBuffer` + nanosecond timestamp directly from
@@ -312,11 +313,76 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
         measuredFPS = settings.highFrameRate60FPS ? 30 : 20
 
         let targetDisplayID = selectedSource?.displayID ?? CGMainDisplayID()
-        if let cgImage = CGDisplayCreateImage(targetDisplayID) {
-            self.latestPreviewImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-            return
+        let cgImage: CGImage?
+        if let screenImage = CGDisplayCreateImage(targetDisplayID) {
+            self.latestPreviewImage = NSImage(cgImage: screenImage, size: NSSize(width: screenImage.width, height: screenImage.height))
+            cgImage = screenImage
+        } else {
+            cgImage = generateSyntheticPreviewFrame(settings: settings, tick: fallbackTickCount)
         }
-        generateSyntheticPreviewFrame(settings: settings, tick: fallbackTickCount)
+
+        if let cgImage, let cb = rawCallbackBox.callback, !rawCallbackBox.isPaused {
+            let timestampNs = Int64(DispatchTime.now().uptimeNanoseconds)
+            if let pixelBuffer = Self.makeNV12PixelBuffer(
+                from: cgImage,
+                width: settings.resolution.width,
+                height: settings.resolution.height,
+                context: fallbackCIContext
+            ) {
+                cb(pixelBuffer, timestampNs)
+            }
+        }
+    }
+
+    /// Converts a `CGImage` into a full-range NV12 (`420f`) `CVPixelBuffer` compatible with `RTCCVPixelBuffer`.
+    nonisolated public static func makeNV12PixelBuffer(
+        from cgImage: CGImage,
+        width: Int,
+        height: Int,
+        context: CIContext = CIContext()
+    ) -> CVPixelBuffer? {
+        let targetWidth = max(2, width & ~1)
+        let targetHeight = max(2, height & ~1)
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+        ]
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            targetWidth,
+            targetHeight,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            attrs as CFDictionary,
+            &pixelBuffer
+        )
+        guard status == kCVReturnSuccess, let pb = pixelBuffer else {
+            return nil
+        }
+
+        let sourceImage = CIImage(cgImage: cgImage)
+        let srcExtent = sourceImage.extent
+        guard srcExtent.width > 0, srcExtent.height > 0 else {
+            return nil
+        }
+
+        let scale = min(CGFloat(targetWidth) / srcExtent.width, CGFloat(targetHeight) / srcExtent.height)
+        let scaledWidth = srcExtent.width * scale
+        let scaledHeight = srcExtent.height * scale
+        let tx = (CGFloat(targetWidth) - scaledWidth) * 0.5
+        let ty = (CGFloat(targetHeight) - scaledHeight) * 0.5
+
+        let scaled = sourceImage
+            .transformed(by: CGAffineTransform(translationX: -srcExtent.origin.x, y: -srcExtent.origin.y))
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            .transformed(by: CGAffineTransform(translationX: tx, y: ty))
+        let background = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        let composited = scaled.composited(over: background)
+
+        context.render(composited, to: pb)
+        return pb
     }
 
     public func togglePause() {
@@ -386,7 +452,8 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 
-    private func generateSyntheticPreviewFrame(settings: UserSettings, tick: Int = 0) {
+    @discardableResult
+    private func generateSyntheticPreviewFrame(settings: UserSettings, tick: Int = 0) -> CGImage? {
         let size = NSSize(width: 960, height: 540)
         let img = NSImage(size: size)
         img.lockFocus()
@@ -395,16 +462,23 @@ public final class ScreenCaptureService: NSObject, ObservableObject {
 
         let pulseX = CGFloat((tick * 12) % 860) + 40
         NSColor(calibratedRed: 0.357, green: 0.176, blue: 0.506, alpha: 0.9).setFill()
-        NSBezierPath(roundedRect: NSRect(x: pulseX, y: 200, width: 60, height: 14), xRadius: 7, yRadius: 7).fill()
+        NSBezierPath(roundedRect: NSRect(x: pulseX, y: 185, width: 60, height: 14), xRadius: 7, yRadius: 7).fill()
 
-        let attrs: [NSAttributedString.Key: Any] = [
+        let titleAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.boldSystemFont(ofSize: 22),
             .foregroundColor: NSColor.white
         ]
+        let subtitleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 16),
+            .foregroundColor: NSColor.systemOrange
+        ]
         let text = "SMART Mirror Native • \(settings.resolution.rawValue) @ \(settings.highFrameRate60FPS ? 60 : 30) FPS (Frame #\(capturedFrameCount))"
-        text.draw(at: NSPoint(x: 40, y: 270), withAttributes: attrs)
+        text.draw(at: NSPoint(x: 40, y: 290), withAttributes: titleAttrs)
+        let hint = "Bildschirmaufnahme-Berechtigung in macOS aktivieren (Datenschutz & Sicherheit)"
+        hint.draw(at: NSPoint(x: 40, y: 245), withAttributes: subtitleAttrs)
         img.unlockFocus()
         self.latestPreviewImage = img
+        return img.cgImage(forProposedRect: nil, context: nil, hints: nil)
     }
 }
 

@@ -33,6 +33,82 @@ public final class WebRTCManager: NSObject, @unchecked Sendable {
     private var targetFPS: Int = 60
     private var pendingRemoteCandidates: [RTCIceCandidate] = []
     private var hasSentTrackUuid: Bool = false
+    private var pushedFrameCount: Int = 0
+
+    // MARK: - Helpers (`DNRTCSignalingImp` & `dnrtc::Peer`)
+
+    /// `DNRTCSignalingImp` serializes `callId` with `QUuid::toString(QUuid::WithoutBraces)` (lowercase hyphenated UUID without `{}`).
+    public static func normalizeCallId(_ raw: String) -> String {
+        raw.trimmingCharacters(in: CharacterSet(charactersIn: "{}").union(.whitespacesAndNewlines))
+            .lowercased()
+    }
+
+    /// Mirrors `dnrtc::Peer::preferredCodec` + `dnrtc::Peer::setMaxBitrate`:
+    /// prioritizes `H264` payload types on the `m=video` line and sets `b=AS:<maxBitrateKbps>` in the video media section.
+    public static func optimizeSDPForSMARTBoard(_ sdp: String, maxBitrateKbps: Int) -> String {
+        let usesCRLF = sdp.contains("\r\n")
+        let separator = usesCRLF ? "\r\n" : "\n"
+        var lines = sdp.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let hadTrailingNewline = lines.last == ""
+        if hadTrailingNewline {
+            lines.removeLast()
+        }
+
+        guard let videoLineIdx = lines.firstIndex(where: { $0.hasPrefix("m=video ") }) else {
+            return sdp
+        }
+        let videoSectionEnd = lines[(videoLineIdx + 1)...].firstIndex(where: { $0.hasPrefix("m=") }) ?? lines.count
+
+        // Collect all H264 payload types in the m=video section
+        var h264PayloadTypes: [String] = []
+        for idx in (videoLineIdx + 1)..<videoSectionEnd {
+            let line = lines[idx]
+            if line.hasPrefix("a=rtpmap:") {
+                let afterPrefix = line.dropFirst("a=rtpmap:".count)
+                let parts = afterPrefix.split(separator: " ", maxSplits: 1)
+                if parts.count == 2 && parts[1].uppercased().hasPrefix("H264/") {
+                    h264PayloadTypes.append(String(parts[0]))
+                }
+            }
+        }
+
+        // Reorder m=video payload types so H264 appears first while keeping relative order of others
+        if !h264PayloadTypes.isEmpty {
+            let videoParts = lines[videoLineIdx].split(separator: " ").map(String.init)
+            if videoParts.count > 3 {
+                let header = Array(videoParts[0..<3])
+                let payloadTypes = Array(videoParts[3...])
+                let h264Set = Set(h264PayloadTypes)
+                let prioritized = payloadTypes.filter { h264Set.contains($0) }
+                let remaining = payloadTypes.filter { !h264Set.contains($0) }
+                lines[videoLineIdx] = (header + prioritized + remaining).joined(separator: " ")
+            }
+        }
+
+        // Set or replace b=AS:<maxBitrateKbps> inside the video section
+        let bitrateLine = "b=AS:\(maxBitrateKbps)"
+        if let existingBitrateIdx = ((videoLineIdx + 1)..<videoSectionEnd).first(where: { lines[$0].hasPrefix("b=AS:") }) {
+            lines[existingBitrateIdx] = bitrateLine
+        } else if let cLineIdx = ((videoLineIdx + 1)..<videoSectionEnd).first(where: { lines[$0].hasPrefix("c=") }) {
+            lines.insert(bitrateLine, at: cLineIdx + 1)
+        } else {
+            lines.insert(bitrateLine, at: videoLineIdx + 1)
+        }
+
+        var result = lines.joined(separator: separator)
+        if hadTrailingNewline {
+            result += separator
+        }
+        return result
+    }
+
+    private func maxBitrateKbps(for resolution: StreamingResolution) -> Int {
+        switch resolution {
+        case .p720: return 2500
+        case .p1080: return 4044
+        case .p4K: return 8000
+        }
+    }
 
     // MARK: - Signaling Callbacks (wired by SignalingClient)
 
@@ -63,39 +139,42 @@ public final class WebRTCManager: NSObject, @unchecked Sendable {
     }
 
     /// Starts an outgoing screen share call (`Call::callUp`), prepares `RTCPeerConnection` + `RTCVideoTrack`,
-    /// and emits `onSendCallUp(callId)`.
+    /// and emits `onSendCallUp(normalizedCallId)`.
     public func startOutgoingCall(callId: String, resolution: StreamingResolution, fps: Int) {
+        let normalizedId = Self.normalizeCallId(callId)
         signalingQueue.async { [weak self] in
             guard let self else { return }
             self.cleanupPeerConnectionLocked()
 
             self.stateLock.withLock {
-                self.activeCallId = callId
+                self.activeCallId = normalizedId
                 self.activeStreamId = "{\(UUID().uuidString.lowercased())}"
                 self.targetResolution = resolution
                 self.targetFPS = fps
                 self.hasSentTrackUuid = false
+                self.pushedFrameCount = 0
                 self.pendingRemoteCandidates.removeAll()
             }
 
             guard self.setupPeerConnectionLocked(resolution: resolution, fps: fps) else {
-                self.logger.log(.error, category: "WebRTC", "RTCPeerConnection konnte für Call \(callId) nicht erstellt werden.")
+                self.logger.log(.error, category: "WebRTC", "RTCPeerConnection konnte für Call \(normalizedId) nicht erstellt werden.")
                 return
             }
 
-            self.logger.log(.info, category: "WebRTC", "Starte ausgehenden Call \(callId) (\(resolution.width)x\(resolution.height) @ \(fps) FPS) -> sende call-up")
-            self.onSendCallUp?(callId)
+            self.logger.log(.info, category: "WebRTC", "Starte ausgehenden Call \(normalizedId) (\(resolution.width)x\(resolution.height) @ \(fps) FPS) -> sende call-up")
+            self.onSendCallUp?(normalizedId)
         }
     }
 
     /// Invoked when the SMART Board receiver answers `call-up` with `accept-call`.
-    /// Creates an SDP Offer, applies local description, sends `negotiating(offer)` and `track-uuid`.
+    /// Creates an SDP Offer, optimizes H.264/bitrate, applies local description, and sends `track-uuid` + `negotiating(offer)`.
     public func handleAcceptCall(callId: String) {
+        let normalizedId = Self.normalizeCallId(callId)
         signalingQueue.async { [weak self] in
             guard let self else { return }
-            let currentCall = self.stateLock.withLock { self.activeCallId }
-            guard currentCall == nil || currentCall?.lowercased() == callId.lowercased() else {
-                self.logger.log(.warn, category: "WebRTC", "accept-call für fremde Call-ID \(callId) ignoriert (aktiv: \(currentCall ?? "nil"))")
+            let (currentCall, resolution) = self.stateLock.withLock { (self.activeCallId, self.targetResolution) }
+            if let currentCall, Self.normalizeCallId(currentCall) != normalizedId {
+                self.logger.log(.warn, category: "WebRTC", "accept-call für fremde Call-ID \(normalizedId) ignoriert (aktiv: \(currentCall))")
                 return
             }
 
@@ -104,7 +183,7 @@ public final class WebRTCManager: NSObject, @unchecked Sendable {
                 return
             }
 
-            self.logger.log(.info, category: "WebRTC", "accept-call erhalten für \(callId) -> erzeuge SDP Offer")
+            self.logger.log(.info, category: "WebRTC", "accept-call erhalten für \(normalizedId) -> erzeuge SDP Offer")
             let constraints = RTCMediaConstraints(
                 mandatoryConstraints: [
                     kRTCMediaConstraintsOfferToReceiveAudio: kRTCMediaConstraintsValueFalse,
@@ -121,15 +200,19 @@ public final class WebRTCManager: NSObject, @unchecked Sendable {
                 }
                 guard let sdp else { return }
 
-                pc.setLocalDescription(sdp) { [weak self] setErr in
+                let bitrate = self.maxBitrateKbps(for: resolution)
+                let optimizedSDPString = Self.optimizeSDPForSMARTBoard(sdp.sdp, maxBitrateKbps: bitrate)
+                let finalOffer = RTCSessionDescription(type: .offer, sdp: optimizedSDPString)
+
+                pc.setLocalDescription(finalOffer) { [weak self] setErr in
                     guard let self else { return }
                     if let setErr {
                         self.logger.log(.error, category: "WebRTC", "setLocalDescription(offer) fehlgeschlagen: \(setErr.localizedDescription)")
                         return
                     }
-                    self.emitTrackUuidIfNeeded(callId: callId)
-                    self.logger.log(.info, category: "WebRTC", "Sende SDP Offer für Call \(callId) (\(sdp.sdp.count) Bytes)")
-                    self.onSendSDP?(callId, "offer", sdp.sdp)
+                    self.emitTrackUuidIfNeeded(callId: normalizedId)
+                    self.logger.log(.info, category: "WebRTC", "Sende SDP Offer für Call \(normalizedId) (\(finalOffer.sdp.count) Bytes, H264 + b=AS:\(bitrate))")
+                    self.onSendSDP?(normalizedId, "offer", finalOffer.sdp)
                 }
             }
         }
@@ -137,35 +220,43 @@ public final class WebRTCManager: NSObject, @unchecked Sendable {
 
     /// Handles an incoming `call-up` from the receiver by ensuring the PeerConnection is prepared and sending `accept-call`.
     public func handleIncomingCallUp(callId: String, resolution: StreamingResolution, fps: Int) {
+        let normalizedId = Self.normalizeCallId(callId)
         signalingQueue.async { [weak self] in
             guard let self else { return }
             let existingPC = self.stateLock.withLock { self.peerConnection }
             if existingPC == nil {
                 self.stateLock.withLock {
-                    self.activeCallId = callId
+                    self.activeCallId = normalizedId
                     self.activeStreamId = "{\(UUID().uuidString.lowercased())}"
                     self.targetResolution = resolution
                     self.targetFPS = fps
                     self.hasSentTrackUuid = false
+                    self.pushedFrameCount = 0
                     self.pendingRemoteCandidates.removeAll()
                 }
                 _ = self.setupPeerConnectionLocked(resolution: resolution, fps: fps)
             } else {
                 self.stateLock.withLock {
-                    self.activeCallId = callId
+                    self.activeCallId = normalizedId
                 }
             }
 
-            self.logger.log(.info, category: "WebRTC", "Eingehendes call-up für \(callId) -> sende accept-call")
-            self.onSendAcceptCall?(callId)
+            self.logger.log(.info, category: "WebRTC", "Eingehendes call-up für \(normalizedId) -> sende accept-call")
+            self.onSendAcceptCall?(normalizedId)
         }
     }
 
     /// Handles incoming `negotiating` SDP (`offer` or `answer`).
     public func handleRemoteSDP(callId: String, type: String, sdp: String) {
+        let normalizedId = Self.normalizeCallId(callId)
         signalingQueue.async { [weak self] in
             guard let self else { return }
-            guard let pc = self.stateLock.withLock({ self.peerConnection }) else {
+            let (currentCall, pc, resolution) = self.stateLock.withLock { (self.activeCallId, self.peerConnection, self.targetResolution) }
+            if let currentCall, !normalizedId.isEmpty, Self.normalizeCallId(currentCall) != normalizedId {
+                self.logger.log(.warn, category: "WebRTC", "Remote SDP (\(type)) für fremde Call-ID \(normalizedId) ignoriert (aktiv: \(currentCall))")
+                return
+            }
+            guard let pc else {
                 self.logger.log(.warn, category: "WebRTC", "Remote SDP (\(type)) erhalten, aber keine aktive PeerConnection")
                 return
             }
@@ -184,7 +275,7 @@ public final class WebRTCManager: NSObject, @unchecked Sendable {
             }
 
             let remoteDesc = RTCSessionDescription(type: sdpType, sdp: sdp)
-            self.logger.log(.info, category: "WebRTC", "Setze Remote SDP (\(type)) für Call \(callId)")
+            self.logger.log(.info, category: "WebRTC", "Setze Remote SDP (\(type)) für Call \(normalizedId)")
 
             pc.setRemoteDescription(remoteDesc) { [weak self] error in
                 guard let self else { return }
@@ -204,15 +295,19 @@ public final class WebRTCManager: NSObject, @unchecked Sendable {
                             return
                         }
                         guard let answerSDP else { return }
-                        pc.setLocalDescription(answerSDP) { [weak self] setErr in
+                        let bitrate = self.maxBitrateKbps(for: resolution)
+                        let optimizedAnswer = Self.optimizeSDPForSMARTBoard(answerSDP.sdp, maxBitrateKbps: bitrate)
+                        let finalAnswer = RTCSessionDescription(type: .answer, sdp: optimizedAnswer)
+                        pc.setLocalDescription(finalAnswer) { [weak self] setErr in
                             guard let self else { return }
                             if let setErr {
                                 self.logger.log(.error, category: "WebRTC", "setLocalDescription(answer) Fehler: \(setErr.localizedDescription)")
                                 return
                             }
-                            self.emitTrackUuidIfNeeded(callId: callId)
-                            self.logger.log(.info, category: "WebRTC", "Sende SDP Answer für Call \(callId)")
-                            self.onSendSDP?(callId, "answer", answerSDP.sdp)
+                            let effectiveCallId = normalizedId.isEmpty ? (currentCall ?? "") : normalizedId
+                            self.emitTrackUuidIfNeeded(callId: effectiveCallId)
+                            self.logger.log(.info, category: "WebRTC", "Sende SDP Answer für Call \(effectiveCallId)")
+                            self.onSendSDP?(effectiveCallId, "answer", finalAnswer.sdp)
                         }
                     }
                 }
@@ -226,9 +321,16 @@ public final class WebRTCManager: NSObject, @unchecked Sendable {
         guard !trimmed.isEmpty else {
             return
         }
+        let normalizedId = Self.normalizeCallId(callId)
 
         signalingQueue.async { [weak self] in
             guard let self else { return }
+            let currentCall = self.stateLock.withLock { self.activeCallId }
+            if let currentCall, !normalizedId.isEmpty, Self.normalizeCallId(currentCall) != normalizedId {
+                self.logger.log(.warn, category: "WebRTC", "ICE Candidate für fremde Call-ID \(normalizedId) ignoriert (aktiv: \(currentCall))")
+                return
+            }
+
             let rtcCandidate = RTCIceCandidate(sdp: trimmed, sdpMLineIndex: sdpMLineIndex, sdpMid: sdpMid.isEmpty ? "0" : sdpMid)
             guard let pc = self.stateLock.withLock({ self.peerConnection }) else {
                 self.stateLock.withLock {
@@ -254,8 +356,22 @@ public final class WebRTCManager: NSObject, @unchecked Sendable {
 
     /// Pushes a raw `CVPixelBuffer` directly from ScreenCaptureKit's video queue into WebRTC (`RTCVideoSource`).
     public func pushVideoFrame(pixelBuffer: CVPixelBuffer, timestampNs: Int64) {
-        let (capturer, source) = stateLock.withLock { (videoCapturer, videoSource) }
+        let (capturer, source, count) = stateLock.withLock { () -> (RTCVideoCapturer?, RTCVideoSource?, Int) in
+            guard let capturer = videoCapturer, let source = videoSource else {
+                return (nil, nil, 0)
+            }
+            pushedFrameCount += 1
+            return (capturer, source, pushedFrameCount)
+        }
         guard let capturer, let source else { return }
+
+        if count == 1 {
+            let w = CVPixelBufferGetWidth(pixelBuffer)
+            let h = CVPixelBufferGetHeight(pixelBuffer)
+            logger.log(.info, category: "WebRTC", "Erster Video-Frame an RTCVideoSource übergeben (\(w)x\(h))")
+        } else if count % 300 == 0 {
+            logger.log(.debug, category: "WebRTC", "WebRTC Video-Frames gesendet: \(count)")
+        }
 
         let rtcPixelBuffer = RTCCVPixelBuffer(pixelBuffer: pixelBuffer)
         let frame = RTCVideoFrame(buffer: rtcPixelBuffer, rotation: ._0, timeStampNs: timestampNs)
@@ -342,6 +458,7 @@ public final class WebRTCManager: NSObject, @unchecked Sendable {
             dataChannel = nil
             activeCallId = nil
             hasSentTrackUuid = false
+            pushedFrameCount = 0
             pendingRemoteCandidates.removeAll()
             return (p, d)
         }

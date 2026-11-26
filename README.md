@@ -28,7 +28,7 @@ Das Projekt entstand durch eine systematische Reverse-Engineering-Analyse der or
 
 ---
 
-## 🔍 Rekonstruierte Protokoll- & Krypto-Architektur (v1.1.0)
+## 🔍 Rekonstruierte Protokoll- & Krypto-Architektur (v1.2.0)
 
 1. **`ClientSettings.dn` (AES-256-CBC)**:
    - Schlüsselableitung: `SHA256(QSslKey::toPem(":/certificates/montagebox_key-nopass.pem"))`
@@ -39,8 +39,8 @@ Das Projekt entstand durch eine systematische Reverse-Engineering-Analyse der or
 3. **`MeetingIDFactory` & Echtes DisplayNote Montage Signaling (`SignalingClient`)**:
    - **6–8-stellige Sitzungs-ID & Raumnamen (`XMPPClient`)**: Echter RFC 6120 XMPP-Client über `CFStream` mit **STARTTLS** (`xmpp.displaynote.com:443`), `SASL PLAIN` (`\0mco.2.49\0LL1npSzYin7scJ8R`), Resource Bind (`X/{UUID}`), `RequestReceiverJidIq` an `meetings.swoodle.service.xmpp.displaynote.com` sowie automatischem `<montage-signaling>`-Tunnel als Fallback bei getrennten VLANs.
    - **10-stellige Sitzungs-ID & lokale Empfänger (`LocalWebSocketClient`)**: Direkt-IP-Auflösung (32-Bit-IPv4 $\leftrightarrow$ 10-stellige ID) und lokaler Secure WebSocket (`wss://<ip>:<port>`) mit Binary-WebSocket-Frames (`local-subscription` $\rightarrow$ `connect` $\rightarrow$ `connected_to_montage`) inkl. Akzeptanz selbstsignierter Empfängerzertifikate.
-   - **Natives WebRTC-Streaming (`WebRTCManager` + `StunTurnClient`)**: Dynamische TURN/STUN-Credentials via `stun-turn-rest-api.displaynote.com` (`x-stunturn-rnd` + HMAC-SHA1 `x-stunturn-rnd-sig`), natives `arm64` **`WebRTC.framework` (M158)** (`RTCPeerConnectionFactory`, `RTCVideoSource(forScreenCast: true)`, `RTCCVPixelBuffer`), DisplayNote Signaling (`call-up`, `accept-call`, `negotiating`, `track-uuid`), Zielbitrate `4044 kbps` bei 1080p.
-   - **`DEMO` / `000000`-Modus & Diagnose-Logging (`FileLogger`)**: Nur `DEMO` / `000000` nutzt den lokalen Simulator (kein stilles Simulator-Fallback mehr bei echten IDs). Persistentes Rotations-Log unter `~/Library/Application Support/SMARTMirrorNative/logs/macmirror.log` plus eingebauter **Live-Verbindungstest (XMPP + STUN/TURN)** in der UI.
+   - **Natives WebRTC-Streaming (`WebRTCManager` + `StunTurnClient`)**: Dynamische TURN/STUN-Credentials via `stun-turn-rest-api.displaynote.com` (`x-stunturn-rnd` + HMAC-SHA1 `x-stunturn-rnd-sig`), natives `arm64` **`WebRTC.framework` (M158)** (`RTCPeerConnectionFactory`, `RTCVideoSource(forScreenCast: true)`, `RTCCVPixelBuffer`), DisplayNote Signaling (`call-up`, `accept-call`, `negotiating`, `track-uuid` – `callId` ohne `{}` entsprechend `QUuid::WithoutBraces`, H.264-SDP-Priorisierung & `b=AS:4044` bei 1080p) sowie NV12-Fallback-Frame-Streaming (`makeNV12PixelBuffer`) falls macOS-TCC-Rechte noch ausstehen.
+   - **`DEMO` / `000000`-Modus & Diagnose-Logging (`FileLogger`)**: Nur `DEMO` / `000000` nutzt den lokalen Simulator (kein stilles Simulator-Fallback mehr bei echten IDs). Persistentes Rotations-Log unter `~/Library/Application Support/SMARTMirrorNative/logs/macmirror.log` plus eingebauter **Live-Verbindungstest (XMPP + STUN/TURN)** in der UI. **11 XCTests** verifizieren Krypto, Protokoll, SDP-Optimierung, NV12-Konvertierung und Live-Server-Handshakes.
 
 ---
 

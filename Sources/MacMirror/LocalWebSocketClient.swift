@@ -117,7 +117,7 @@ public final class LocalWebSocketClient: NSObject, URLSessionWebSocketDelegate, 
 
         if let text = String(data: data, encoding: .utf8) {
             let subject = (jsonObject["subject"] as? String) ?? "unknown"
-            logger.log(.debug, category: "WSS-TX", "[\(subject)] \(text.prefix(500))")
+            logger.log(.debug, category: "WSS-TX", "[\(subject)] \(text.prefix(2000))")
         }
 
         // Send strictly as WebSocket Binary Frame matching LocalClientMessenger::send -> QWebSocket::sendBinaryMessage
@@ -176,7 +176,7 @@ public final class LocalWebSocketClient: NSObject, URLSessionWebSocketDelegate, 
 
                 if let data = payloadData {
                     if let rawText = String(data: data, encoding: .utf8) {
-                        self.logger.log(.debug, category: "WSS-RX", String(rawText.prefix(700)))
+                        self.logger.log(.debug, category: "WSS-RX", String(rawText.prefix(2000)))
                     }
                     if let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
                         self.onMessage?(dict)
